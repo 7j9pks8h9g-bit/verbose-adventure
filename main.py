@@ -352,6 +352,246 @@ async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_u
     return None
 
 
+# ====================== Smart entry: exchange prices, own statistics, order flow ======================
+# All of this only FILTERS trades (per wallet, off by default) and is recorded next to every virtual trade so that it can be
+# compared later. It never changes the signals themselves. Every check fails OPEN: no data = the trade is not blocked.
+REF_ON = os.getenv("REF_FEED", "true").strip().lower() == "true"
+REF_WS_URL = os.getenv("REF_WS_URL", "wss://ws-feed.exchange.coinbase.com")
+REF_PRODUCTS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD", "XRPUSDT": "XRP-USD"}
+REF_TOL_BPS = float(os.getenv("REF_TOL_BPS", "1.5"))      # exchange may differ from Chainlink by this much before it counts
+REF_MOM_BPS = float(os.getenv("REF_MOM_BPS", "3.0"))      # ... or move this much against the signal in the last 10 s
+REF_STALE_SEC = 10.0
+CALIB_FILTER_MIN_N = int(os.getenv("CALIB_FILTER_MIN_N", "60"))        # samples needed before the statistics may block a trade
+CALIB_FILTER_MIN_PNL = float(os.getenv("CALIB_FILTER_MIN_PNL", "0"))   # cents per share
+FLOW_WINDOW_SEC = int(os.getenv("FLOW_WINDOW_SEC", "90"))
+FLOW_MIN_USD = float(os.getenv("FLOW_MIN_USD", "200"))
+FLOW_MIN_SHARE = float(os.getenv("FLOW_MIN_SHARE", "0.40"))
+
+_REF_REV = {v: k for k, v in REF_PRODUCTS.items()}
+ref_hist: Dict[str, deque] = {s_: deque(maxlen=3000) for s_ in SYMBOLS}      # (unix_ts, price), one tick per 0.5 s per coin
+ref_diag = {"connected": False, "msgs": 0, "last_msg": 0.0, "error": None, "reconnects": 0}
+_ref_last_store: Dict[str, float] = {}
+
+
+def ref_handle(raw) -> bool:
+    """Parse one Coinbase ticker message. Returns True if a price was stored."""
+    try:
+        msg = json.loads(raw)
+        if not isinstance(msg, dict) or msg.get("type") != "ticker":
+            return False
+        sym = _REF_REV.get(msg.get("product_id"))
+        px = float(msg.get("price"))
+        if not sym or px <= 0:
+            return False
+    except Exception:
+        return False
+    now = time.time()
+    ref_diag["msgs"] += 1
+    ref_diag["last_msg"] = now
+    if now - _ref_last_store.get(sym, 0.0) >= 0.5:
+        _ref_last_store[sym] = now
+        ref_hist[sym].append((now, px))
+    return True
+
+
+async def ref_session():
+    async with websockets.connect(REF_WS_URL, ping_interval=20, close_timeout=5, open_timeout=10) as ws:
+        await ws.send(json.dumps({"type": "subscribe", "product_ids": list(REF_PRODUCTS.values()), "channels": ["ticker"]}))
+        ref_diag["connected"] = True
+        ref_diag["error"] = None
+        last = time.monotonic()
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            except asyncio.TimeoutError:
+                raw = None
+            if raw is not None and ref_handle(raw):
+                last = time.monotonic()
+            if time.monotonic() - last > 40:
+                raise RuntimeError("no exchange prices for 40s")
+
+
+async def ref_loop():
+    delay = 3.0
+    while True:
+        try:
+            await ref_session()
+            delay = 3.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            ref_diag["connected"] = False
+            ref_diag["error"] = repr(e)[:150]
+            ref_diag["reconnects"] += 1
+            logger.warning(f"exchange feed reconnect in {delay:.0f}s: {e!r}")
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30.0)
+
+
+def ref_price_at(symbol: str, ts: float, tol: float = 15.0) -> Optional[float]:
+    """Exchange price at (the last tick at or before) ts; None if we have nothing close enough."""
+    for t, px in reversed(ref_hist.get(symbol) or ()):
+        if t <= ts:
+            return px if ts - t <= tol else None
+    return None
+
+
+def ref_info(symbol: str, side: Optional[str], start_unix: int) -> Optional[dict]:
+    """Does the exchange price agree with the signal? lead = move since window start, mom10 = last 10 seconds."""
+    try:
+        h = ref_hist.get(symbol)
+        if not REF_ON or not h or side not in ("UP", "DOWN"):
+            return None
+        now = time.time()
+        t_last, p_last = h[-1]
+        if now - t_last > REF_STALE_SEC:
+            return None
+        p_open = ref_price_at(symbol, start_unix)
+        p_10 = ref_price_at(symbol, now - 10.0)
+        lead = (p_last / p_open - 1.0) * 1e4 if p_open else None
+        mom = (p_last / p_10 - 1.0) * 1e4 if p_10 else None
+        sgn = 1.0 if side == "UP" else -1.0
+        bad = []
+        if lead is not None and sgn * lead < -REF_TOL_BPS:
+            bad.append(f"біржа {lead:+.1f} bps від open")
+        if mom is not None and sgn * mom < -REF_MOM_BPS:
+            bad.append(f"біржа {mom:+.1f} bps за 10 с проти сигналу")
+        return {"ok": not bad, "lead_bps": round(lead, 1) if lead is not None else None,
+                "mom10_bps": round(mom, 1) if mom is not None else None, "reason": "; ".join(bad)}
+    except Exception:
+        return None
+
+
+def calib_edge(seconds_passed: float, abs_lead: float, tf: Optional[TF] = None) -> Optional[dict]:
+    """What our own recorded history says for this second of the window and this size of lead:
+    average real result per share (after fee) of buying the leading side at the price it really had."""
+    try:
+        tf = tf or TF5
+        if not tf.calib:
+            return None
+        cp = min(tf.cps, key=lambda c: abs(c - seconds_passed))
+        thr = max([t for t in CALIB_THRS if t <= abs_lead] or [0.0])
+        n = na = 0
+        wins = 0
+        sp = 0.0
+        for coin, c, lead, up, win, ask, mom, ts in tf.calib:
+            if c != cp or abs(lead) < thr:
+                continue
+            n += 1
+            wins += win
+            if ask is not None and 0 < ask < 1:
+                na += 1
+                sp += (1.0 if win else 0.0) - ask - fee_per_share(ask)
+        if not na:
+            return None
+        return {"cp": cp, "thr": int(thr), "n": n, "n_ask": na, "wr": round(wins / n * 100, 1), "pnl": round(sp / na * 100, 2)}
+    except Exception:
+        return None
+
+
+def _to_ts(v) -> float:
+    if v is None:
+        return 0.0
+    try:
+        x = float(v)
+    except Exception:
+        try:
+            return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0.0
+    return x / 1000.0 if x > 1e11 else x
+
+
+async def flow_check(client: httpx.AsyncClient, coin: str, side: str, start_unix: int) -> Optional[dict]:
+    """Who is buying this 5m market right now: share of the last FLOW_WINDOW_SEC seconds of BUY volume that went to our side."""
+    try:
+        meta = await paper_market_meta(client, f"{coin.lower()}-updown-5m-{start_unix}")
+        if not meta or not meta[0]:
+            return None
+        cid, tmap = meta
+        r = await client.get("https://data-api.polymarket.com/v2/trades",
+                             params={"condition": cid, "limit": 500, "taker_only": "false"}, timeout=5.0)
+        if r.status_code != 200:
+            return None
+        body = r.json()
+        rows = body.get("data") if isinstance(body, dict) else body
+        if not isinstance(rows, list):
+            return None
+        now = time.time()
+        buy = {"Up": 0.0, "Down": 0.0}
+        for t in rows:
+            if not isinstance(t, dict) or str(t.get("side", "")).upper() != "BUY":
+                continue
+            ts = _to_ts(t.get("timestamp") or t.get("created_at") or t.get("createdAt"))
+            if not ts or now - ts > FLOW_WINDOW_SEC:
+                continue
+            outcome = t.get("outcome")
+            if outcome not in ("Up", "Down"):
+                outcome = tmap.get(str(t.get("token_id") or t.get("asset") or t.get("assetId") or t.get("asset_id") or ""))
+            if outcome not in ("Up", "Down"):
+                continue
+            try:
+                buy[outcome] += float(t.get("size")) * float(t.get("price"))
+            except Exception:
+                continue
+        total = buy["Up"] + buy["Down"]
+        mine = buy["Up"] if side == "UP" else buy["Down"]
+        return {"usd": round(total, 0), "share": round(mine / total, 3) if total > 0 else None}
+    except Exception as e:
+        logger.warning(f"flow_check failed: {e}")
+        return None
+
+
+def build_entry_ctx(symbol: str, side: str, start_unix: int, seconds_passed: float, abs_lead: float, tf: Optional[TF] = None) -> dict:
+    """Everything the wallets may want to know about this signal (no network, never raises)."""
+    ctx: dict = {}
+    try:
+        ctx["ref"] = ref_info(symbol, side, start_unix)
+        ctx["calib"] = calib_edge(seconds_passed, abs_lead, tf)
+        vs = vol_state.get(symbol) or {}
+        ctx["vol"] = {"active": bool(vs.get("active")), "level": int(vs.get("level") or 0), "ratio": vs.get("ratio")}
+    except Exception as e:
+        logger.warning(f"entry ctx failed: {e}")
+    return ctx
+
+
+def _smart_skip_reason(w: dict, ctx: dict) -> Optional[str]:
+    """The reason this wallet should NOT take the trade according to its 'smart entry' switches (None = go ahead)."""
+    if w.get("use_calib"):
+        c = ctx.get("calib")
+        if c and c["n_ask"] >= CALIB_FILTER_MIN_N and c["pnl"] < CALIB_FILTER_MIN_PNL:
+            return (f"статистика: на {c['cp']} с при відриві ≥{c['thr']} bps історично {c['pnl']:+.1f}¢ на акцію "
+                    f"(WR {c['wr']:.0f}%, {c['n_ask']} випадків)")
+    if w.get("use_ref"):
+        r = ctx.get("ref")
+        if r and not r.get("ok", True):
+            return "біржі проти: " + (r.get("reason") or "розбіжність")
+    if w.get("use_flow"):
+        f = ctx.get("flow")
+        if f and f.get("share") is not None and f["usd"] >= FLOW_MIN_USD and f["share"] < FLOW_MIN_SHARE:
+            return f"потік проти: лише {f['share']*100:.0f}% купівель за наш бік (${f['usd']:.0f} за {FLOW_WINDOW_SEC} с)"
+    if w.get("vol_guard"):
+        v = ctx.get("vol") or {}
+        if v.get("active") and v.get("level", 0) >= 2:
+            return f"висока волатильність ({VOL_LEVELS.get(v['level'], '')}, ×{(v.get('ratio') or 0):.1f})"
+    return None
+
+
+def _ind_summary(ctx: dict) -> dict:
+    """Compact indicators stored with a virtual trade (shown in the list, used for later comparison)."""
+    out = {}
+    r, c, f, v = ctx.get("ref"), ctx.get("calib"), ctx.get("flow"), ctx.get("vol")
+    if r and r.get("lead_bps") is not None:
+        out["ref"] = r["lead_bps"]
+    if c:
+        out["stat"] = c["pnl"]
+    if f and f.get("share") is not None:
+        out["flow"] = round(f["share"] * 100)
+    if v and v.get("ratio") is not None:
+        out["vol"] = round(v["ratio"], 1)
+    return out
+
+
 # ====================== Virtual (paper) trading: 3 independent wallets ======================
 PAPER_FILE = os.getenv("PAPER_FILE", "paper_state.json")
 PAPER_FEE_RATE = 0.25      # approx. Polymarket crypto taker fee: fee = shares * 0.25 * (p*(1-p))**2
@@ -371,7 +611,11 @@ def _paper_default(name: str = "") -> dict:
         "stake_value": 10.0,
         "min_edge": 0.0,          # % ; 0 = filter off
         "min_price": 0,           # cents ; crowd-confirmation filter (0 = off)
-        "max_price": 99,          # cents ; do not buy above this
+        "max_price": 90,          # cents ; do not buy above this (at 97-99c one loss eats ~30 wins)
+        "use_calib": False,       # skip when our own recorded statistics say this second/lead loses money
+        "use_ref": False,         # skip when the exchange price (Coinbase) disagrees with the signal
+        "use_flow": False,        # skip when most of the recent Polymarket buying goes to the other side
+        "vol_guard": False,       # skip during high volatility
         "coins": {c: True for c in PAPER_COINS},
         "trades": [],
         "next_id": 1,
@@ -397,6 +641,8 @@ def _paper_apply(w: dict, data: dict, idx: int):
     base = _paper_default(f"Гаманець {idx + 1}")
     base.update({k: v for k, v in data.items() if k in base})
     base["coins"] = {c: bool((data.get("coins") or {}).get(c, True)) for c in PAPER_COINS}
+    for k in ("use_calib", "use_ref", "use_flow", "vol_guard"):
+        base[k] = bool(base.get(k))
     nm = str(base.get("name") or "").strip()[:24]
     base["name"] = nm or f"Гаманець {idx + 1}"
     w.clear()
@@ -512,7 +758,7 @@ async def _paper_get_asks(client: httpx.AsyncClient, coin: str, side: str, start
 
 
 def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, start_unix: int,
-                  p_model: Optional[float], mode: str, asks, reason):
+                  p_model: Optional[float], mode: str, asks, reason, ctx: Optional[dict] = None):
     """Open a virtual position for ONE wallet at the real order book (walks the asks). No awaits: atomic."""
     try:
         # state may have changed while we were waiting for the network
@@ -531,6 +777,11 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
             return
         if best * 100 > w.get("max_price", 99):
             paper_skip(w, coin, side, start_unix, f"ціна {best*100:.0f}¢ вища за макс. {w['max_price']}¢")
+            return
+        ctx = ctx or {}
+        why = _smart_skip_reason(w, ctx)
+        if why:
+            paper_skip(w, coin, side, start_unix, why)
             return
         p_eff = (p_model - PAPER_MODEL_HAIRCUT) if p_model is not None else None
         c_best = best + fee_per_share(best)
@@ -600,6 +851,7 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
             "model_p": (round(p_model, 3) if p_model is not None else None),
             "edge": (round((p_eff - (avg + fee_per_share(avg))) * 100, 1) if p_eff is not None else None),
             "status": "open",
+            "ind": _ind_summary(ctx),
             "pnl": 0.0,
             "settled_at": None,
             "balance_after": None,
@@ -624,7 +876,7 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
 
 
 async def paper_open(client: httpx.AsyncClient, symbol: str, side: str, start_unix: int, p_model: Optional[float] = None,
-                     mode: str = "confirm"):
+                     mode: str = "confirm", ctx: Optional[dict] = None):
     """A 5m signal fired: every enabled wallet decides on its own (own filters / stake). The order book is fetched once."""
     coin = symbol.replace("USDT", "")
     try:
@@ -633,9 +885,12 @@ async def paper_open(client: httpx.AsyncClient, symbol: str, side: str, start_un
                 t["status"] == "open" and t["symbol"] == coin and t["window_start"] == start_unix for t in w["trades"])
         if not any(wants(w) for w in wallets):
             return
+        ctx = dict(ctx or {})
+        if any(wants(w) and w.get("use_flow") for w in wallets):
+            ctx["flow"] = await flow_check(client, coin, side, start_unix)
         asks, reason = await _paper_get_asks(client, coin, side, start_unix)
         for w in wallets:
-            _paper_open_w(w, client, coin, side, start_unix, p_model, mode, asks, reason)
+            _paper_open_w(w, client, coin, side, start_unix, p_model, mode, asks, reason, ctx)
     except Exception as e:
         logger.warning(f"paper_open dispatcher error: {e}")
 
@@ -1644,7 +1899,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         ws.last_signal = entry
         signal_history.insert(0, entry)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
-            spawn(paper_open(client, symbol, signal["side"], start_unix, p_side, mode))
+            ctx = build_entry_ctx(symbol, signal["side"], start_unix, seconds_passed, abs(signal.get("lead_bps") or 0.0), tf)
+            entry["ind"] = _ind_summary(ctx)
+            spawn(paper_open(client, symbol, signal["side"], start_unix, p_side, mode, ctx))
         spawn(_attach_mkt_price(client, entry, symbol.replace("USDT", ""), signal["side"], start_unix, tf))
         if len(signal_history) > HISTORY_KEEP:
             del signal_history[HISTORY_KEEP:]
@@ -1761,6 +2018,8 @@ async def api_status(request):
             "model_p_up": (lambda p: round(p, 3) if p is not None else None)(model_prob_up(ws.price_to_beat, current, seconds_passed, ws.series, tf.seconds)),
             "source": ws.source,
             "flip": _flip_info(symbol, ws, current, lead, time_left),
+            "ref": ref_info(symbol, (ws.last_signal or {}).get("side") if ws.signal_sent else live.get("side"),
+                            int(window_start.timestamp())),
             "stale": bool(ws.last_error),
             "series": [[t, round(p, 4)] for t, p in ws.series],
             "twap60": (round(twap_last_seconds(ws.series), 4) if ws.series else None),
@@ -1816,6 +2075,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
+                         "ref": {"on": REF_ON, **{k: (round(time.time() - v, 1) if k == "last_msg" and v else v) for k, v in ref_diag.items()}},
                          "tf15": {"on": ENABLE_15M, "confirm_at": CONFIRM_AT_15, "early_from": EARLY_FROM_15,
                                   "error": TF15.error, "paused": [s.replace("USDT", "") for s, w in TF15.state.items() if w.last_error]},
                          "thresholds": {"min_lead_bps": MIN_LEAD_BPS, "min_mom_short": MIN_MOM_SHORT,
@@ -1938,6 +2198,9 @@ header{padding-right:52px}
       <div style="font-size:.72rem;color:var(--muted);margin:10px 0 2px">Фільтри входу (0 = вимкнено):</div>
       <div class="prow"><label>Мін. edge %</label><input class="inp" id="pedge" type="number" inputmode="decimal"></div>
       <div class="prow"><label>Ціна ¢ від</label><input class="inp" id="pminp" type="number" inputmode="numeric" style="flex:1"><label style="min-width:30px;text-align:center">до</label><input class="inp" id="pmaxp" type="number" inputmode="numeric" style="flex:1"></div>
+      <div style="font-size:.72rem;color:var(--muted);margin:10px 0 4px">Розумний вхід: пропускати угоду, якщо…</div>
+      <div class="ctabs" id="pflags" style="flex-wrap:wrap"><button data-f="use_calib" style="flex:1 1 46%">статистика проти</button><button data-f="use_ref" style="flex:1 1 46%">біржі проти</button><button data-f="use_flow" style="flex:1 1 46%">потік проти</button><button data-f="vol_guard" style="flex:1 1 46%">висока волатильність</button></div>
+      <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-top:4px"><b>Статистика</b>: за твоїми записами в цій секунді й при такому відриві купівля стабільно у мінусі (від 60 випадків). <b>Біржі</b>: ціна на Coinbase іде проти сигналу. <b>Потік</b>: за останні 90 с більшість купівель на Polymarket за іншу сторону. Усе вимкнено за замовчуванням. Перевіряй на окремому гаманці.</div>
       <div class="prow"><button class="pgo" id="psave">Зберегти</button><span id="pmsg" style="font-size:.78rem;color:var(--up)"></span></div>
       <div class="prow" style="margin-top:14px"><label>Депозит $</label><input class="inp" id="pdep" type="number" inputmode="decimal" style="flex:1"><button class="pgh" id="preset">Скинути рахунок</button></div>
       <div style="font-size:.7rem;color:var(--muted)">Зміни депозит і натисни «Зберегти» (або «Скинути рахунок»): баланс стане рівним депозиту, історія віртуальних угод буде стерта.</div>
@@ -2094,6 +2357,9 @@ function render(d,sx){
       sh=`<span class="bs bw" title="ранній прогноз, низька впевненість">ранній ${m.early.side==="UP"?"↑":"↓"}</span>`;
     }
     body+=`<div class="mrow"><div style="font-weight:600">${n}</div><div>${f(m.open,n==="XRP"?4:2)}</div><div>${f(m.current,n==="XRP"?4:2)}</div><div>${sh}</div></div>`;
+    if(m.ref&&!m.ref.ok&&!m.stale){
+      body+=`<div style="font-size:.74rem;line-height:1.4;margin:-2px 0 8px;padding:0 4px;color:#f97316">⚠ ${n}: ${escH(m.ref.reason)} (Coinbase). Ціна на біржі іде проти прогнозу.</div>`;
+    }
     const fl=m.flip;
     if(fl&&!m.stale){
       const dir=fl.leader==="UP"?"ВНИЗ":"ВГОРУ",dec=n==="XRP"?4:2;
@@ -2167,14 +2433,16 @@ for(const sx of ["","15"]){
 (function(){
   let timer=null;
   const esc=x=>String(x).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-  let pinit=false,pen=false,pcoins={},pdepSrv=0,pw=0,ctimer=null;
+  let pinit=false,pen=false,pcoins={},pdepSrv=0,pw=0,ctimer=null,pflags={};
   const money=x=>(x<0?'-':'')+'$'+Math.abs(x).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
   function drawCfg(){
     const e=document.getElementById('pen');e.textContent=pen?'УВІМК':'ВИМК';e.className='pbtn'+(pen?' on':'');
     document.querySelectorAll('#pcoins button').forEach(b=>{b.className=pcoins[b.dataset.c]?'on':''});
+    document.querySelectorAll('#pflags button').forEach(b=>{b.className=pflags[b.dataset.f]?'on':''});
   }
   function fillCfg(c){
     pen=c.enabled;pcoins=Object.assign({},c.coins);pdepSrv=c.deposit;
+    pflags={use_calib:c.use_calib,use_ref:c.use_ref,use_flow:c.use_flow,vol_guard:c.vol_guard};
     document.getElementById('pname').value=c.name||'';
     document.getElementById('pmode').value=c.stake_mode;
     document.getElementById('pval').value=c.stake_value;
@@ -2207,7 +2475,7 @@ for(const sx of ["","15"]){
         x+="<div class='wrow'><div style='display:flex;justify-content:space-between'><span>"+t.symbol+" <span style='color:"+sc+"'>"+t.side+"</span></span>"+st+"</div><div class='sub'>"+new Date(t.ts*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+" · "+(t.reason||'')+"</div></div>";
         continue;
       }
-      x+="<div class='wrow'><div style='display:flex;justify-content:space-between'><span>"+t.symbol+" <span style='color:"+sc+"'>"+t.side+"</span></span>"+st+"</div><div class='sub'>"+tmm+" · вхід "+Math.round(t.entry*100)+"¢ · ставка "+money(t.cost)+" · комісія "+money(t.fee)+(t.model_p!=null?" · модель "+Math.round(t.model_p*100)+"%":"")+(t.edge!=null?" · edge "+(t.edge>=0?'+':'')+t.edge+"%":"")+"</div></div>";
+      x+="<div class='wrow'><div style='display:flex;justify-content:space-between'><span>"+t.symbol+" <span style='color:"+sc+"'>"+t.side+"</span></span>"+st+"</div><div class='sub'>"+tmm+" · вхід "+Math.round(t.entry*100)+"¢ · ставка "+money(t.cost)+" · комісія "+money(t.fee)+(t.model_p!=null?" · модель "+Math.round(t.model_p*100)+"%":"")+(t.edge!=null?" · edge "+(t.edge>=0?'+':'')+t.edge+"%":"")+(t.ind&&Object.keys(t.ind).length?"<br>"+(t.ind.ref!=null?"біржа "+(t.ind.ref>=0?'+':'')+t.ind.ref+" bps · ":"")+(t.ind.flow!=null?"потік "+t.ind.flow+"% · ":"")+(t.ind.vol!=null?"волат. ×"+t.ind.vol+" · ":"")+(t.ind.stat!=null?"стат. "+(t.ind.stat>=0?'+':'')+t.ind.stat+"¢":""):"")+"</div></div>";
     }
     document.getElementById('plist').innerHTML=x||"<div style='color:var(--muted);font-size:.85rem'>Ще немає угод. Бот відкриє віртуальну угоду на наступному сигналі.</div>";
   }
@@ -2280,7 +2548,7 @@ for(const sx of ["","15"]){
     if(b&&b.dataset.w!==undefined){pw=+b.dataset.w;pinit=false;document.getElementById('plist').innerHTML='';document.getElementById('pacc').innerHTML='';loadP()}
   };
   async function saveCfg(explicit){
-    const body={enabled:pen,coins:pcoins};
+    const body=Object.assign({enabled:pen,coins:pcoins},pflags);
     body.stake_mode=document.getElementById('pmode').value;
     body.stake_value=parseFloat(document.getElementById('pval').value);
     body.min_edge=parseFloat(document.getElementById('pedge').value)||0;
@@ -2303,6 +2571,7 @@ for(const sx of ["","15"]){
   }
   document.getElementById('pen').onclick=()=>{pen=!pen;drawCfg();saveCfg(false)};
   document.getElementById('pcoins').onclick=e=>{const c=e.target.dataset&&e.target.dataset.c;if(c){pcoins[c]=!pcoins[c];drawCfg();saveCfg(false)}};
+  document.getElementById('pflags').onclick=e=>{const f=e.target.dataset&&e.target.dataset.f;if(f){pflags[f]=!pflags[f];drawCfg();saveCfg(false)}};
   document.getElementById('psave').onclick=()=>saveCfg(true);
   document.getElementById('preset').onclick=async()=>{
     if(!confirm('Скинути віртуальний рахунок і стерти історію угод?'))return;
@@ -2391,6 +2660,8 @@ async def dashboard(request):
 
 async def on_startup():
     spawn(supervise("rtds", rtds_loop))
+    if REF_ON:
+        spawn(supervise("ref", ref_loop))
     spawn(supervise("price", lambda: price_loop(TF5)))
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
@@ -2439,6 +2710,7 @@ async def _paper_payload(idx: int = 0):
             "min_edge": w["min_edge"],
             "min_price": w["min_price"],
             "max_price": w["max_price"],
+            "use_calib": w["use_calib"], "use_ref": w["use_ref"], "use_flow": w["use_flow"], "vol_guard": w["vol_guard"],
             "deposit": w["deposit"],
         },
         "account": {
@@ -2478,6 +2750,9 @@ async def api_paper_config(request):
         for c in PAPER_COINS:
             if c in coins:
                 w["coins"][c] = bool(coins[c])
+    for k in ("use_calib", "use_ref", "use_flow", "vol_guard"):
+        if k in b:
+            w[k] = bool(b[k])
     mode = b.get("stake_mode")
     if mode in ("pct", "usd", "kelly"):
         w["stake_mode"] = mode
