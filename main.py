@@ -1695,8 +1695,11 @@ for _tf in TFS.values():
 
 
 async def _mid_up(client: httpx.AsyncClient, coin: str, start_unix: int, tf: TF) -> Optional[float]:
-    """Polymarket crowd probability of UP = middle of the best bid/ask of the Up token."""
+    """Polymarket crowd probability of UP = the price the market page shows for Up (midpoint, or last trade if the spread is wide)."""
     try:
+        q = quote_get(tf, coin + "USDT", 3.0) if QUOTES_ON else None
+        if q:
+            return q["up"]["price"]
         meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
         if not meta or not meta[0]:
             return None
@@ -1769,7 +1772,8 @@ def fc_features(symbol: str, ws, tf: TF, price: float, t_now: float, start_unix:
     rm = max(-5.0, min(5.0, (r.get("mom10_bps") or 0.0) / 10.0))
     c = fc_cache.get((tf.key, symbol)) or {}
     fresh = c.get("start") == start_unix
-    mid = c.get("mid") if fresh else None
+    qlive = quote_get(tf, symbol, 3.0) if QUOTES_ON else None
+    mid = qlive["up"]["price"] if qlive else (c.get("mid") if fresh else None)     # the live market price when we have it
     mk = _logit(mid, 0.01) if mid is not None else 0.0
     fl_raw = c.get("flow") if fresh else None
     share = fl_raw.get("share") if fl_raw else None
@@ -1921,6 +1925,169 @@ async def api_forecast_stats(request):
     return JSONResponse(out)
 
 
+# ====================== Live Polymarket quote board (what the market page shows) ======================
+# One batched request per second for the Up and Down tokens of every current 5m/15m market.
+# Polymarket shows the MIDPOINT of best bid/ask as the price, or the last trade when the spread is wider than 10c;
+# the buy buttons show the best ask. The bot now shows and uses exactly these numbers (no more 3-8 s old copies).
+QUOTES_ON = os.getenv("QUOTES", "true").strip().lower() == "true"
+quotes: Dict[tuple, dict] = {}                 # (tf.key, symbol) -> {"start", "ts", "up": {...}, "down": {...}}
+_quote_meta_cache: Dict[tuple, tuple] = {}     # (tf.key, symbol, start) -> (up_token, down_token)
+_quote_meta_miss: Dict[tuple, float] = {}
+quote_diag = {"ok": 0, "fail": 0, "batch": True, "last": 0.0, "error": None}
+
+
+def _quote_from_book(book: dict) -> Optional[dict]:
+    def lv(side):
+        out = []
+        for x in (book.get(side) or []):
+            try:
+                pr, sz = float(x["price"]), float(x["size"])
+            except Exception:
+                continue
+            if sz > 0 and 0 < pr < 1.0001:
+                out.append(pr)
+        return out
+    bids, asks = lv("bids"), lv("asks")
+    bid = max(bids) if bids else None
+    ask = min(asks) if asks else None
+    ask99 = min([a for a in asks if a <= 0.99] or [None]) if asks else None
+    try:
+        last = float(book.get("last_trade_price")) if book.get("last_trade_price") not in (None, "") else None
+    except Exception:
+        last = None
+    mid = (bid + ask) / 2.0 if (bid is not None and ask is not None) else None
+    if mid is not None and (ask - bid) <= 0.10:
+        price = mid
+    elif last is not None and last > 0:
+        price = last
+    else:
+        price = mid if mid is not None else (ask if ask is not None else bid)
+    if price is None:
+        return None
+    return {"bid": bid, "ask": ask, "ask99": ask99, "mid": mid, "last": last, "price": price}
+
+
+async def _quote_meta(client: httpx.AsyncClient, tf: TF, symbol: str, start: int):
+    key = (tf.key, symbol, start)
+    if key in _quote_meta_cache:
+        return _quote_meta_cache[key]
+    if time.time() - _quote_meta_miss.get(key, 0.0) < 3.0:
+        return None
+    try:
+        meta = await asyncio.wait_for(paper_market_meta(client, f"{symbol.replace('USDT', '').lower()}-updown-{tf.key}-{start}"), 6.0)
+        up = next((t for t, o in (meta[1] if meta else {}).items() if o.lower() == "up"), None)
+        dn = next((t for t, o in (meta[1] if meta else {}).items() if o.lower() == "down"), None)
+        if up and dn:
+            _quote_meta_cache[key] = (up, dn)
+            for k in [k for k in _quote_meta_cache if k[2] < start - 1800]:
+                _quote_meta_cache.pop(k, None)
+            return (up, dn)
+    except Exception:
+        pass
+    _quote_meta_miss[key] = time.time()
+    return None
+
+
+async def _fetch_books(client: httpx.AsyncClient, ids: list) -> dict:
+    """{token_id: book}. One batched POST; if that is not available, single requests (slower loop)."""
+    if quote_diag["batch"]:
+        try:
+            r = await client.post("https://clob.polymarket.com/books", json=[{"token_id": t} for t in ids], timeout=4.0)
+            data = r.json() if r.status_code == 200 else None
+            if isinstance(data, list):
+                out = {str(b.get("asset_id")): b for b in data if isinstance(b, dict) and b.get("asset_id")}
+                if out:
+                    return out
+        except Exception as e:
+            quote_diag["error"] = repr(e)[:120]
+        quote_diag["batch"] = False                      # fall back to single requests and try batching again later
+        quote_diag["batch_off_at"] = time.time()
+    elif time.time() - quote_diag.get("batch_off_at", 0.0) > 120:
+        quote_diag["batch"] = True
+
+    sem = asyncio.Semaphore(6)
+
+    async def one(t):
+        async with sem:
+            try:
+                r = await client.get("https://clob.polymarket.com/book", params={"token_id": t}, timeout=3.0)
+                b = r.json()
+                if r.status_code == 200 and isinstance(b, dict):
+                    b.setdefault("asset_id", t)
+                    return t, b
+            except Exception:
+                pass
+            return t, None
+    return {t: b for t, b in await asyncio.gather(*(one(t) for t in ids)) if b}
+
+
+async def quotes_loop():
+    async with httpx.AsyncClient(headers={"User-Agent": "Mozilla/5.0"}) as client:
+        while True:
+            t0 = time.monotonic()
+            try:
+                jobs = []
+                for tf in (TFS.values() if ENABLE_15M else [TF5]):
+                    start = get_window_start_unix(tf)
+                    for sym in tf.state:
+                        jobs.append((tf, sym, start))
+                metas = await asyncio.gather(*(_quote_meta(client, tf, sym, st) for tf, sym, st in jobs))
+                live_jobs = [(tf, sym, st, m_) for (tf, sym, st), m_ in zip(jobs, metas) if m_]
+                ids = sorted({t for _, _, _, m_ in live_jobs for t in m_})
+                if ids:
+                    books = await _fetch_books(client, ids)
+                    now = time.time()
+                    for tf, sym, st, (up, dn) in live_jobs:
+                        qu, qd = books.get(up), books.get(dn)
+                        qu = _quote_from_book(qu) if qu else None
+                        qd = _quote_from_book(qd) if qd else None
+                        if qu and qd:
+                            quotes[(tf.key, sym)] = {"start": st, "ts": now, "up": qu, "down": qd}
+                    quote_diag["ok"] += 1
+                    quote_diag["last"] = now
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                quote_diag["fail"] += 1
+                quote_diag["error"] = repr(e)[:120]
+                logger.warning(f"quotes loop: {e}")
+            await asyncio.sleep(max(0.2, (1.0 if quote_diag["batch"] else 3.0) - (time.monotonic() - t0)))
+
+
+def quote_get(tf: TF, symbol: str, max_age: float = 4.0) -> Optional[dict]:
+    q = quotes.get((tf.key, symbol))
+    if q and q["start"] == get_window_start_unix(tf) and time.time() - q["ts"] <= max_age:
+        return q
+    return None
+
+
+def _quote_view(tf: TF, symbol: str, max_age: float = 10.0) -> Optional[dict]:
+    q = quote_get(tf, symbol, max_age)
+    if not q:
+        return None
+
+    def c(v):
+        return None if v is None else round(v * 100.0, 1)
+    return {"u": c(q["up"]["price"]), "d": c(q["down"]["price"]), "ua": c(q["up"]["ask"]), "da": c(q["down"]["ask"]),
+            "age": round(time.time() - q["ts"], 1)}
+
+
+async def api_ticks(request):
+    """Tiny payload for the fast price refresh: live Chainlink price + live Polymarket quote of every coin."""
+    tf = _tf_from(request)
+    out = {}
+    mono = time.monotonic()
+    for sym in tf.state:
+        px = live_chainlink.get(sym)
+        ts = live_chainlink_ts.get(sym)
+        out[sym.replace("USDT", "")] = {
+            "p": round(px, 6) if px is not None else None,
+            "a": round(mono - ts, 1) if ts is not None else None,
+            "q": _quote_view(tf, sym),
+        }
+    return JSONResponse({"tf": tf.key, "t": time.time(), "c": out})
+
+
 # ====================== Market-price gate: no signals when Polymarket has already decided ======================
 # A signal is only useful while the market is still unsure. When the side already costs 95-99c the bet pays ~1-5c
 # and one loss wipes out dozens of wins, so such a signal is held back (and released if the price comes back down).
@@ -1966,6 +2133,10 @@ async def _mkt_ask_once(client: httpx.AsyncClient, coin: str, side: str, start_u
     """Best ask (0..1) of the side right now. 1.0 = nothing left to buy below 99c (market decided).
     None = unknown (network / market not found): never blocks a signal."""
     try:
+        q = quote_get(tf, coin + "USDT", 3.0) if QUOTES_ON else None
+        if q:
+            side_q = q["up" if side == "UP" else "down"]
+            return side_q["ask99"] if side_q["ask99"] is not None else 1.0
         meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
         if not meta or not meta[0]:
             return None
@@ -2020,7 +2191,7 @@ async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", 
             return
         coin = symbol.replace("USDT", "")
         g = ws.val_gate
-        if g is None or g[0] != side or time.monotonic() - ws.val_gate_ts >= 3.0:
+        if g is None or g[0] != side or time.monotonic() - ws.val_gate_ts >= (1.0 if QUOTES_ON else 3.0):
             ask = await _mkt_ask_once(client, coin, side, start_unix, tf)
             ws.val_gate, ws.val_gate_ts = (side, ask), time.monotonic()
         else:
@@ -2462,7 +2633,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     if signal and (sig_cfg.get("max_mkt", 0) > 0 or sig_cfg.get("min_mkt", 0) > 0):
         side_g = signal["side"]
         g = ws.mkt_gate
-        if g is None or g[0] != side_g or time.monotonic() - ws.mkt_gate_ts >= 3.0:
+        if g is None or g[0] != side_g or time.monotonic() - ws.mkt_gate_ts >= (1.0 if QUOTES_ON else 3.0):
             px_g = await _mkt_ask_once(client, symbol.replace("USDT", ""), side_g, start_unix, tf)
             ws.mkt_gate, ws.mkt_gate_ts = (side_g, px_g), time.monotonic()
         else:
@@ -2600,12 +2771,17 @@ async def api_status(request):
         if ws.price_to_beat is None:
             markets[name] = {"status": "waiting", "error": ws.last_error}
             continue
-        current = ws.last_price or ws.price_to_beat
+        lc, lts = live_chainlink.get(symbol), live_chainlink_ts.get(symbol)
+        if lc is not None and lts is not None and time.monotonic() - lts <= CL_FRESH_SEC:
+            current = lc                      # the price as it is right now, not the one from the last 1.5 s loop tick
+        else:
+            current = ws.last_price or ws.price_to_beat
         lead = ((current - ws.price_to_beat) / ws.price_to_beat) * 10000
         live = generate_signal(ws.price_to_beat, current, max(seconds_passed, tf.confirm_at), ws.prices, tf)
         markets[name] = {
-            "open": round(ws.price_to_beat, 4),
-            "current": round(current, 4),
+            "open": round(ws.price_to_beat, 6),
+            "current": round(current, 6),
+            "quote": _quote_view(tf, symbol),
             "lead_bps": round(lead, 2),
             "signal_sent": ws.signal_sent,
             "signal": ws.last_signal,
@@ -2683,6 +2859,7 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
+                         "quotes": {"on": QUOTES_ON, **{k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in quote_diag.items() if k != "batch_off_at"}},
                          "ref": {"on": REF_ON, **{k: (round(time.time() - v, 1) if k == "last_msg" and v else v) for k, v in ref_diag.items()}},
                          "tf15": {"on": ENABLE_15M, "confirm_at": CONFIRM_AT_15, "early_from": EARLY_FROM_15,
                                   "error": TF15.error, "paused": [s.replace("USDT", "") for s, w in TF15.state.items() if w.last_error]},
@@ -2825,7 +3002,9 @@ header{padding-right:52px}
 <nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv5">📊<span>Графік</span></button></nav>
 <script>
 const S=["BTC","ETH","SOL","XRP","DOGE","BNB","HYPE"];
-const dp=n=>n==="XRP"?4:(n==="DOGE"?5:(n==="HYPE"?3:2));
+const dp=n=>({XRP:4,DOGE:6,BNB:4,HYPE:4})[n]||2;      // the same decimals the market page shows
+const fp=(n,x)=>x==null?"—":Number(x).toLocaleString("en-US",{minimumFractionDigits:dp(n),maximumFractionDigits:dp(n)});
+const fcent=v=>v==null?"—":(v<10?Number(v).toFixed(1):String(Math.round(v)));
 function f(n,d=2){return n==null?"—":Number(n).toFixed(d)}
 // two views share the same code: "" = 5m (main page), "15" = 15m sheet. Element ids carry the suffix.
 const VS={"":{cs:"BTC",cm:"c",d:null,thr:"6",tf:"5m"},"15":{cs:"BTC",cm:"c",d:null,thr:"6",tf:"15m"}};
@@ -2952,7 +3131,7 @@ function render(d,sx){
     if(!m)continue;
     if(m.status==="waiting"){top+=`<div class="ac"><div class="an">${n}</div><div class="ap">—</div></div>`;continue}
     const c=m.lead_bps>=0?"pos":"neg";
-    top+=`<div class="ac"><div class="an">${n} · ${m.source||""}</div><div class="ap">$${f(m.current,dp(n))}</div><div class="ach ${c}">${m.lead_bps>=0?"+":""}${m.lead_bps} bps</div></div>`;
+    top+=`<div class="ac"><div class="an">${n} · ${m.source||""}</div><div class="ap">$<span data-pc="${n}">${fp(n,m.current)}</span></div><div class="ach ${c}">${m.lead_bps>=0?"+":""}${m.lead_bps} bps</div></div>`;
   }
   E("top",sx).innerHTML=top;
   let body="",anyFlip=false;
@@ -2981,9 +3160,12 @@ function render(d,sx){
     }else if(m.early&&m.early.side){
       sh=`<span class="bs bw" title="ранній прогноз, низька впевненість">ранній ${m.early.side==="UP"?"↑":"↓"}</span>`;
     }
-    body+=`<div class="mrow"><div style="font-weight:600">${n}</div><div>${f(m.open,dp(n))}</div><div>${f(m.current,dp(n))}</div><div>${sh}</div></div>`;
+    body+=`<div class="mrow"><div style="font-weight:600">${n}</div><div>${fp(n,m.open)}</div><div data-nw="${n}">${fp(n,m.current)}</div><div>${sh}</div></div>`;
     if(m.ref&&!m.ref.ok&&!m.stale){
       body+=`<div style="font-size:.74rem;line-height:1.4;margin:-2px 0 8px;padding:0 4px;color:#f97316">⚠ ${n}: ${escH(m.ref.reason)} (Coinbase). Ціна на біржі іде проти прогнозу.</div>`;
+    }
+    if(m.quote&&!m.stale){
+      body+=`<div style="font-size:.74rem;padding:0 4px;margin:-2px 0 6px;color:var(--muted)">Polymarket ${n}: <b style="color:var(--up)">▲ <span data-qu="${n}">${fcent(m.quote.u)}</span>¢</b> <b style="color:var(--down)">▼ <span data-qd="${n}">${fcent(m.quote.d)}</span>¢</b> · купити ▲ <span data-qua="${n}">${fcent(m.quote.ua)}</span>¢ ▼ <span data-qda="${n}">${fcent(m.quote.da)}</span>¢</div>`;
     }
     if(m.value){
       body+=`<div style="font-size:.78rem;line-height:1.4;margin:-2px 0 8px;padding:0 4px;color:var(--up)">💎 <b>${n}: ринок помиляється.</b> ${m.value.side==="UP"?"ВГОРУ":"ВНИЗ"} за ${Math.round(m.value.mkt_price*100)}¢, модель ${Math.round(m.value.model_p*100)}%, edge +${m.value.edge}% (сигнал на ${m.value.fired_at} с).</div>`;
@@ -3077,6 +3259,29 @@ async function loadCal(sx){
     if(!d.total)h+="<div style='color:var(--muted);margin-top:6px'>Збираю дані: перші результати через одне вікно, надійні висновки після доби роботи.</div>";
     E("calBody",sx).innerHTML=h;
   }catch(e){}
+}
+function applyTicks(d,sx){
+  const top=E("top",sx),mk=E("mkt",sx);
+  const setT=(root,sel,txt)=>{if(!root)return;root.querySelectorAll(sel).forEach(el=>{if(el.textContent!==txt)el.textContent=txt})};
+  for(const n of Object.keys(d.c||{})){
+    const c=d.c[n];if(!c||c.p==null)continue;
+    setT(top,'[data-pc="'+n+'"]',fp(n,c.p));
+    setT(mk,'[data-nw="'+n+'"]',fp(n,c.p));
+    if(c.q){
+      setT(mk,'[data-qu="'+n+'"]',fcent(c.q.u));setT(mk,'[data-qd="'+n+'"]',fcent(c.q.d));
+      setT(mk,'[data-qua="'+n+'"]',fcent(c.q.ua));setT(mk,'[data-qda="'+n+'"]',fcent(c.q.da));
+    }
+  }
+}
+let tickBusy=false;
+async function tick(){
+  if(tickBusy||document.hidden)return;
+  const open=id=>{const e=document.getElementById(id);return e&&e.classList.contains("open")};
+  if(open("vpap")||open("vchart"))return;
+  const sx=open("v15")?"15":"";
+  tickBusy=true;
+  try{applyTicks(await(await fetch("/api/ticks?tf="+VS[sx].tf)).json(),sx)}catch(e){}
+  finally{tickBusy=false}
 }
 async function refresh(sx){
   sx=(typeof sx==="string")?sx:"";
@@ -3287,7 +3492,7 @@ for(const sx of ["","15"]){
   document.getElementById('nv6').onclick=()=>show('t15');
   document.getElementById('ktabs').onclick=e=>{const s=e.target.dataset&&e.target.dataset.s;if(s){csym=s;loadChart()}};
 })();
-refresh();setInterval(refresh,2000);
+refresh();setInterval(refresh,2000);setInterval(tick,700);
 loadCal();setInterval(loadCal,30000);
 </script>
 </body>
@@ -3341,6 +3546,8 @@ async def dashboard(request):
 
 async def on_startup():
     spawn(supervise("rtds", rtds_loop))
+    if QUOTES_ON:
+        spawn(supervise("quotes", quotes_loop))
     if REF_ON:
         spawn(supervise("ref", ref_loop))
     if FC_ON:
@@ -3509,6 +3716,7 @@ app = Starlette(
     routes=[
         Route("/", dashboard),
         Route("/api/status", api_status),
+        Route("/api/ticks", api_ticks),
         Route("/api/paper", api_paper),
         Route("/api/paper/config", api_paper_config, methods=["POST"]),
         Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
