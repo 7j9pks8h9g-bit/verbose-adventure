@@ -11,6 +11,7 @@ import time
 import math
 import bisect
 import json
+from statistics import NormalDist
 import base64
 import secrets
 import asyncio
@@ -27,7 +28,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Route
 
-SYMBOLS = [s.strip().upper() for s in os.getenv("SYMBOLS", "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT").split(",")]
+SYMBOLS = [s.strip().upper() for s in os.getenv("SYMBOLS", "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,DOGEUSDT,BNBUSDT,HYPEUSDT").split(",")]
 MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "0.78"))
 WINDOW_SECONDS = 300
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "").strip()
@@ -61,6 +62,9 @@ CHAINLINK_SYM = {
     "ETHUSDT": "eth/usd",
     "SOLUSDT": "sol/usd",
     "XRPUSDT": "xrp/usd",
+    "DOGEUSDT": "doge/usd",
+    "BNBUSDT": "bnb/usd",
+    "HYPEUSDT": "hype/usd",
 }
 SYM_FROM_CL = {v: k for k, v in CHAINLINK_SYM.items()}
 
@@ -86,6 +90,14 @@ class WindowState:
         self.prev_tail: list = []                # last prices of the previous window (trend before the start)
         self.calib_done: set = set()             # calibration checkpoints already handled in this window
         self.calib_pending: list = []            # calibration samples waiting for the window result
+        self.mkt_gate = None                     # (side, best ask) from the last market-price check
+        self.mkt_gate_ts: float = 0.0
+        self.blocked: Optional[dict] = None      # a signal was ready but the market had already priced it in
+        self.fc_pending: list = []               # forecast samples of this window waiting for the real result
+        self.value_sent: bool = False            # a "market is wrong" signal was already fired in this window
+        self.value_entry: Optional[dict] = None
+        self.val_gate = None                     # (side, best ask) from the last market-price check of the value scan
+        self.val_gate_ts: float = 0.0
 
     def reset(self, price: float, start: datetime, source: str = ""):
         self.price_to_beat = price
@@ -105,6 +117,14 @@ class WindowState:
         self.open_confirmed = False
         self.calib_done = set()
         self.calib_pending = []
+        self.mkt_gate = None
+        self.mkt_gate_ts = 0.0
+        self.blocked = None
+        self.fc_pending = []
+        self.value_sent = False
+        self.value_entry = None
+        self.val_gate = None
+        self.val_gate_ts = 0.0
 
 
 class TF:
@@ -155,7 +175,8 @@ def momentum_bps(prices: deque, lookback: int = 12) -> float:
     return (prices[-1] - prices[-lookback]) / prices[-lookback] * 10000
 
 
-def generate_signal(price_to_beat: float, current_price: float, seconds_passed: int, prices: deque, tf: Optional["TF"] = None) -> dict:
+def generate_signal(price_to_beat: float, current_price: float, seconds_passed: int, prices: deque, tf: Optional["TF"] = None,
+                    min_t: Optional[int] = None) -> dict:
     """
     Multi-factor signal inspired by jury-style bots:
     - Judge 1: Lead vs priceToBeat (Chainlink open)
@@ -164,7 +185,7 @@ def generate_signal(price_to_beat: float, current_price: float, seconds_passed: 
     Only fire when majority agree + strong enough edge.
     """
     tf = tf or TF5
-    if seconds_passed < tf.confirm_at:
+    if seconds_passed < (tf.confirm_at if min_t is None else min_t):
         return {"side": None, "confidence": 0.0, "reason": "too_early", "score": 0}
 
     lead_bps = ((current_price - price_to_beat) / price_to_beat) * 10000
@@ -247,6 +268,16 @@ def realized_sigma(series, max_pts: int = 80) -> Optional[float]:
 
 def model_prob_up(open_px: Optional[float], price: float, t_now: float, series, T: Optional[float] = None) -> Optional[float]:
     """P(final 60s TWAP >= open) for a driftless random walk (idea: Black-Scholes style HFT bot, TWAP variant)."""
+    ms = _model_ms(open_px, price, t_now, series, T)
+    if ms is None:
+        return None
+    mean, std = ms
+    z = (mean - open_px) / std
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _model_ms(open_px: Optional[float], price: float, t_now: float, series, T: Optional[float] = None):
+    """(expected final TWAP, its standard deviation) under the driftless random walk, in price units."""
     if not open_px or not price:
         return None
     sig = realized_sigma(series)
@@ -266,8 +297,7 @@ def model_prob_up(open_px: Optional[float], price: float, t_now: float, series, 
         mean = f * m_obs + (1 - f) * price
         var = ((1 - f) ** 2) * sigma * sigma * (r / 3.0)
     var = max(var, (sigma * sigma) * 0.5)      # never claim certainty
-    z = (mean - open_px) / math.sqrt(var)
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    return mean, math.sqrt(var)
 
 
 def fee_per_share(p: float) -> float:
@@ -357,7 +387,7 @@ async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_u
 # compared later. It never changes the signals themselves. Every check fails OPEN: no data = the trade is not blocked.
 REF_ON = os.getenv("REF_FEED", "true").strip().lower() == "true"
 REF_WS_URL = os.getenv("REF_WS_URL", "wss://ws-feed.exchange.coinbase.com")
-REF_PRODUCTS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD", "XRPUSDT": "XRP-USD"}
+REF_PRODUCTS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD", "XRPUSDT": "XRP-USD", "DOGEUSDT": "DOGE-USD"}
 REF_TOL_BPS = float(os.getenv("REF_TOL_BPS", "1.5"))      # exchange may differ from Chainlink by this much before it counts
 REF_MOM_BPS = float(os.getenv("REF_MOM_BPS", "3.0"))      # ... or move this much against the signal in the last 10 s
 REF_STALE_SEC = 10.0
@@ -489,6 +519,77 @@ def calib_edge(seconds_passed: float, abs_lead: float, tf: Optional[TF] = None) 
         return None
 
 
+# A "stat" signal is the normal signal rules (lead + momentum + jury 2/3) applied BEFORE the usual confirmation second, and
+# only when our own recorded history proves that this exact second and lead size is profitable: at least STAT_EARLY_MIN_N
+# samples and a LOWER confidence bound of the average result per share (after fee) above STAT_EARLY_MIN_PNL cents.
+# No proof (not enough data / not profitable) = it simply waits for the normal signal, so nothing is lost.
+STAT_EARLY_ON = os.getenv("STAT_EARLY", "true").strip().lower() == "true"
+STAT_EARLY_MIN_N = int(os.getenv("STAT_EARLY_MIN_N", "80"))
+STAT_EARLY_Z = float(os.getenv("STAT_EARLY_Z", "1.28"))              # 1.28 = 90% one-sided confidence
+STAT_EARLY_MIN_PNL = float(os.getenv("STAT_EARLY_MIN_PNL", "1.0"))   # cents per share, lower bound
+STAT_BANDS = (10.0, 15.0, 20.0, 30.0)                                # lead bands in bps (scaled for longer windows)
+_edge_tab: Dict[str, tuple] = {}
+
+
+def _edge_table(tf: TF) -> dict:
+    """{(checkpoint second, lead band): stats} built from the recorded calibration samples (cached for 20 s)."""
+    now = time.time()
+    c = _edge_tab.get(tf.key)
+    if c and now - c[0] < 20.0:
+        return c[1]
+    acc: Dict[tuple, list] = {}
+    for _coin, cp, lead, _up, win, ask, _mom, _ts in tf.calib:
+        a = abs(lead)
+        band = None
+        for b in STAT_BANDS:
+            if a >= b * tf.lead_scale:
+                band = b
+        if band is None or ask is None or not (0 < ask < 1):
+            continue
+        r = (1.0 if win else 0.0) - ask - fee_per_share(ask)
+        e = acc.setdefault((cp, band), [0, 0.0, 0.0, 0])
+        e[0] += 1
+        e[1] += r
+        e[2] += r * r
+        e[3] += 1 if win else 0
+    tab = {}
+    for k, (n, sm, sq, w) in acc.items():
+        mean = sm / n
+        se = math.sqrt(max(sq / n - mean * mean, 0.0) / n)
+        tab[k] = {"n": n, "pnl": round(mean * 100, 2), "lb": round((mean - STAT_EARLY_Z * se) * 100, 2), "wr": round(w / n * 100, 1)}
+    _edge_tab[tf.key] = (now, tab)
+    return tab
+
+
+def stat_early_signal(symbol: str, ws: "WindowState", price: float, seconds_passed: int, tf: TF) -> Optional[dict]:
+    try:
+        if not STAT_EARLY_ON or not tf.calib or ws.price_to_beat is None:
+            return None
+        cps = [c for c in tf.cps if c <= seconds_passed]
+        if not cps or seconds_passed - cps[-1] > 30 * tf.time_scale:
+            return None
+        cp = cps[-1]
+        sig = generate_signal(ws.price_to_beat, price, seconds_passed, ws.prices, tf, min_t=0)
+        if sig.get("side") is None or sig.get("score", 0) < 2:
+            return None
+        lead = abs(sig.get("lead_bps") or 0.0)
+        band = None
+        for b in STAT_BANDS:
+            if lead >= b * tf.lead_scale:
+                band = b
+        cell = _edge_table(tf).get((cp, band)) if band is not None else None
+        if not cell or cell["n"] < STAT_EARLY_MIN_N or cell["lb"] < STAT_EARLY_MIN_PNL:
+            return None
+        r = ref_info(symbol, sig["side"], int(ws.window_start.timestamp()))
+        if r and not r.get("ok", True):
+            return None
+        sig["stat_edge"] = {"cp": cp, "band": band, "n": cell["n"], "wr": cell["wr"], "pnl": cell["pnl"], "lb": cell["lb"]}
+        return sig
+    except Exception as e:
+        logger.debug(f"stat early: {e}")
+        return None
+
+
 def _to_ts(v) -> float:
     if v is None:
         return 0.0
@@ -502,10 +603,10 @@ def _to_ts(v) -> float:
     return x / 1000.0 if x > 1e11 else x
 
 
-async def flow_check(client: httpx.AsyncClient, coin: str, side: str, start_unix: int) -> Optional[dict]:
+async def flow_check(client: httpx.AsyncClient, coin: str, side: str, start_unix: int, tf: Optional[TF] = None) -> Optional[dict]:
     """Who is buying this 5m market right now: share of the last FLOW_WINDOW_SEC seconds of BUY volume that went to our side."""
     try:
-        meta = await paper_market_meta(client, f"{coin.lower()}-updown-5m-{start_unix}")
+        meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key if tf else '5m'}-{start_unix}")
         if not meta or not meta[0]:
             return None
         cid, tmap = meta
@@ -595,7 +696,8 @@ def _ind_summary(ctx: dict) -> dict:
 # ====================== Virtual (paper) trading: 3 independent wallets ======================
 PAPER_FILE = os.getenv("PAPER_FILE", "paper_state.json")
 PAPER_FEE_RATE = 0.25      # approx. Polymarket crypto taker fee: fee = shares * 0.25 * (p*(1-p))**2
-PAPER_COINS = ["BTC", "ETH", "SOL", "XRP"]
+PAPER_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]
+PAPER_DEFAULT_ON = ("BTC", "ETH", "SOL", "XRP")
 PAPER_MODEL_HAIRCUT = 0.02   # safety haircut on the model probability
 PAPER_KELLY_CAP = 0.10       # never stake more than 10% of balance
 PAPER_N = 3                  # number of virtual wallets (each has its own settings, balance and history)
@@ -616,7 +718,7 @@ def _paper_default(name: str = "") -> dict:
         "use_ref": False,         # skip when the exchange price (Coinbase) disagrees with the signal
         "use_flow": False,        # skip when most of the recent Polymarket buying goes to the other side
         "vol_guard": False,       # skip during high volatility
-        "coins": {c: True for c in PAPER_COINS},
+        "coins": {c: c in PAPER_DEFAULT_ON for c in PAPER_COINS},
         "trades": [],
         "next_id": 1,
     }
@@ -640,7 +742,7 @@ def paper_save():
 def _paper_apply(w: dict, data: dict, idx: int):
     base = _paper_default(f"Гаманець {idx + 1}")
     base.update({k: v for k, v in data.items() if k in base})
-    base["coins"] = {c: bool((data.get("coins") or {}).get(c, True)) for c in PAPER_COINS}
+    base["coins"] = {c: bool((data.get("coins") or {}).get(c, c in PAPER_DEFAULT_ON)) for c in PAPER_COINS}
     for k in ("use_calib", "use_ref", "use_flow", "vol_guard"):
         base[k] = bool(base.get(k))
     nm = str(base.get("name") or "").strip()[:24]
@@ -865,7 +967,7 @@ def _paper_open_w(w: dict, client: httpx.AsyncClient, coin: str, side: str, star
         paper_save()
         logger.info(f"PAPER[{w['name']}] BUY {coin} {side} {shares:.2f} sh @ {avg:.3f} cost ${cost:.2f} fee ${fee:.3f}")
         # real money mirrors wallet 1 only (its filters decide whether a live order is even attempted)
-        if w is wallets[0] and live_rt["armed"] and (mode != "early" or LIVE_ALLOW_EARLY):
+        if w is wallets[0] and live_rt["armed"] and (mode not in ("early", "stat", "value") or LIVE_ALLOW_EARLY):
             spawn(live_buy(client, coin, side, start_unix, trade))
     except Exception as e:
         logger.warning(f"paper_open error [{w.get('name')}]: {e}")
@@ -1531,6 +1633,464 @@ async def _attach_mkt_price(client: httpx.AsyncClient, entry: dict, coin: str, s
         logger.debug(f"mkt price: {e}")
 
 
+# ====================== Combined forecast: P(up) from ALL the factors the bot can see ======================
+# One probability per coin that the window closes UP, built from: the statistical price model (lead, volatility, time left),
+# Chainlink momentum, the exchange price (Coinbase), the Polymarket crowd price, recent Polymarket buying, and the volatility
+# regime. The weights start from a sensible prior and are then LEARNED from the bot's own recorded results (logistic
+# regression pulled towards the prior, accepted only if it beats the prior on data it has not been fitted on).
+# The page shows how often forecasts of each confidence really came true, so the number can be judged, not just believed.
+FC_ON = os.getenv("FORECAST", "true").strip().lower() == "true"
+FC_MIN_FIT = int(os.getenv("FORECAST_MIN_FIT", "300"))
+FC_FEATS = ("lm", "mom", "rl", "rm", "mk", "fl", "vi")
+FC_PRIOR = {"b": 0.0, "lm": 0.75, "mom": 0.04, "rl": 0.05, "rm": 0.03, "mk": 0.45, "fl": 0.15, "vi": -0.10}
+fc_cache: Dict[tuple, dict] = {}
+
+
+def _logit(p: float, lo: float = 0.005) -> float:
+    p = min(max(p, lo), 1.0 - lo)
+    return math.log(p / (1.0 - p))
+
+
+def _sigm(z: float) -> float:
+    z = max(-30.0, min(30.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+for _tf in TFS.values():
+    _tf.fc_train = deque(maxlen=20000)       # [features(7), p_bot, up(1/0), market_p_up|None, checkpoint second, unix ts]
+    _tf.fc_w = dict(FC_PRIOR)
+    _tf.fc_info = {"mode": "prior", "n_fit": 0, "at": 0, "note": "ще мало даних"}
+    _tf.fc_file = os.getenv("FORECAST_FILE", "forecast.json").replace(".json", f"_{_tf.key}.json")
+
+
+def fc_load(tf: TF):
+    try:
+        with open(tf.fc_file) as f:
+            d = json.load(f)
+        for r in d.get("train", []):
+            if isinstance(r, list) and len(r) == 6 and len(r[0]) == len(FC_FEATS):
+                tf.fc_train.append(r)
+        if isinstance(d.get("w"), dict) and all(k in d["w"] for k in FC_PRIOR):
+            tf.fc_w = {k: float(d["w"][k]) for k in FC_PRIOR}
+            tf.fc_info = d.get("info") or tf.fc_info
+        logger.info(f"forecast[{tf.key}] loaded: {len(tf.fc_train)} samples, mode={tf.fc_info.get('mode')}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"forecast load failed: {e}")
+
+
+def fc_save(tf: TF):
+    try:
+        tmp = tf.fc_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"train": list(tf.fc_train), "w": tf.fc_w, "info": tf.fc_info}, f, separators=(",", ":"))
+        os.replace(tmp, tf.fc_file)
+    except Exception as e:
+        logger.warning(f"forecast save failed: {e}")
+
+
+for _tf in TFS.values():
+    fc_load(_tf)
+
+
+async def _mid_up(client: httpx.AsyncClient, coin: str, start_unix: int, tf: TF) -> Optional[float]:
+    """Polymarket crowd probability of UP = middle of the best bid/ask of the Up token."""
+    try:
+        meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
+        if not meta or not meta[0]:
+            return None
+        token = next((t for t, o in meta[1].items() if o.lower() == "up"), None)
+        if not token:
+            return None
+        r = await client.get("https://clob.polymarket.com/book", params={"token_id": token}, timeout=3.0)
+        book = r.json()
+        if r.status_code != 200 or not isinstance(book, dict):
+            return None
+
+        def prices(side):
+            out = []
+            for x in (book.get(side) or []):
+                try:
+                    if float(x["size"]) > 0:
+                        out.append(float(x["price"]))
+                except Exception:
+                    pass
+            return out
+        bids, asks = prices("bids"), prices("asks")
+        if bids and asks:
+            return (max(bids) + min(asks)) / 2.0
+        if asks:
+            return min(asks)
+        if bids:
+            return max(bids)
+        return None
+    except Exception:
+        return None
+
+
+async def _fc_refresh_mid(client, coin, key, start_unix, tf):
+    c = fc_cache.get(key)
+    if c is not None:
+        c["mid"] = await _mid_up(client, coin, start_unix, tf)
+
+
+async def _fc_refresh_flow(client, coin, key, start_unix, tf):
+    c = fc_cache.get(key)
+    if c is not None:
+        c["flow"] = await flow_check(client, coin, "UP", start_unix, tf)
+
+
+def fc_kick(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: TF):
+    """Refresh the Polymarket-side inputs in the background (never blocks the tick): price every 8 s, buying flow every 30 s."""
+    key = (tf.key, symbol)
+    c = fc_cache.get(key)
+    if c is None or c.get("start") != start_unix:
+        c = fc_cache[key] = {"start": start_unix, "mid": None, "mid_ts": 0.0, "flow": None, "flow_ts": 0.0}
+    now = time.time()
+    coin = symbol.replace("USDT", "")
+    if now - c["mid_ts"] >= 8.0:
+        c["mid_ts"] = now
+        spawn(_fc_refresh_mid(client, coin, key, start_unix, tf))
+    if now - c["flow_ts"] >= 30.0:
+        c["flow_ts"] = now
+        spawn(_fc_refresh_flow(client, coin, key, start_unix, tf))
+
+
+def fc_features(symbol: str, ws, tf: TF, price: float, t_now: float, start_unix: int):
+    """(feature vector, readable parts) or None when the model cannot say anything yet."""
+    p_model = model_prob_up(ws.price_to_beat, price, t_now, ws.series, tf.seconds)
+    if p_model is None:
+        return None
+    lm = _logit(p_model)
+    mom = max(-5.0, min(5.0, momentum_bps(ws.prices, 25) / 10.0))
+    r = ref_info(symbol, "UP", start_unix) or {}
+    rl = max(-5.0, min(5.0, (r.get("lead_bps") or 0.0) / 10.0))
+    rm = max(-5.0, min(5.0, (r.get("mom10_bps") or 0.0) / 10.0))
+    c = fc_cache.get((tf.key, symbol)) or {}
+    fresh = c.get("start") == start_unix
+    mid = c.get("mid") if fresh else None
+    mk = _logit(mid, 0.01) if mid is not None else 0.0
+    fl_raw = c.get("flow") if fresh else None
+    share = fl_raw.get("share") if fl_raw else None
+    fl = (share - 0.5) * 2.0 if (share is not None and fl_raw["usd"] >= FLOW_MIN_USD) else 0.0
+    vs = vol_state.get(symbol) or {}
+    ratio = vs.get("ratio") or 1.0
+    vi = max(0.0, min(ratio, 5.0) - 1.0) * lm
+    x = [lm, mom, rl, rm, mk, fl, vi]
+    sig = realized_sigma(ws.series)
+    left = max(tf.seconds - t_now, 0.0)
+    parts = {"model": round(p_model, 3), "market": round(mid, 3) if mid is not None else None,
+             "ref": r.get("lead_bps"), "flow": round(share * 100) if (share is not None and fl_raw["usd"] >= FLOW_MIN_USD) else None,
+             "vol": round(ratio, 1) if vs.get("ratio") else None,
+             "sigma_bps": round(sig * math.sqrt(left) * 1e4, 1) if sig else None}
+    return x, parts
+
+
+def fc_p(tf: TF, x) -> float:
+    w = tf.fc_w
+    return _sigm(w["b"] + sum(w[k] * v for k, v in zip(FC_FEATS, x)))
+
+
+def fc_forecast(symbol: str, ws, tf: TF, price: float, t_now: float, start_unix: int) -> Optional[dict]:
+    try:
+        if not FC_ON or not ws.price_to_beat or not price:
+            return None
+        got = fc_features(symbol, ws, tf, price, t_now, start_unix)
+        if not got:
+            return None
+        x, parts = got
+        p_up = fc_p(tf, x)
+        out = {"p_up": round(p_up, 3), "mode": tf.fc_info.get("mode", "prior"), "n": len(tf.fc_train), "parts": parts}
+        ms = _model_ms(ws.price_to_beat, price, t_now, ws.series, tf.seconds)
+        if ms:
+            # expected (final - open) implied by the combined probability: P(up) = Phi(E / std)  =>  E = std * Phi^-1(P)
+            exp_move = ms[1] * NormalDist().inv_cdf(min(max(p_up, 0.001), 0.999))
+            out["exp"] = round(exp_move, 6)
+            out["exp_bps"] = round(exp_move / ws.price_to_beat * 1e4, 1)
+        return out
+    except Exception as e:
+        logger.debug(f"forecast: {e}")
+        return None
+
+
+def fc_make_sample(symbol: str, ws, tf: TF, price: float, t_now: float, start_unix: int, cp: int) -> Optional[dict]:
+    try:
+        got = fc_features(symbol, ws, tf, price, t_now, start_unix)
+        if not got:
+            return None
+        x, parts = got
+        return {"x": [round(v, 4) for v in x], "p": round(fc_p(tf, x), 4), "mk": parts["market"], "cp": cp}
+    except Exception:
+        return None
+
+
+async def fc_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, pending: list, open_px: Optional[float],
+                    fallback: Optional[float], tf: TF):
+    """The window has ended: attach the real result to the forecast samples (Polymarket close, else our own last price)."""
+    try:
+        final = None
+        for d in (3, 4, 8, 10, 15, 15, 15, 15, 15, 15):
+            await asyncio.sleep(d)
+            final = await fetch_polymarket_close(client, symbol, start_unix, tf)
+            if final is not None:
+                break
+        if final is None:
+            final = fallback
+        if final is None or not open_px:
+            return
+        y = 1 if final >= open_px else 0
+        ts = int(time.time())
+        for smp in pending:
+            tf.fc_train.append([smp["x"], smp["p"], y, smp["mk"], smp["cp"], ts])
+    except Exception as e:
+        logger.warning(f"forecast settle error: {e}")
+
+
+def _fc_fit(rows: list, prior: dict) -> dict:
+    keys = ["b"] + list(FC_FEATS)
+    w = [prior[k] for k in keys]
+    w0 = list(w)
+    n = len(rows)
+    for _ in range(80):
+        g = [0.0] * len(w)
+        for x, y in rows:
+            e = _sigm(w[0] + sum(w[i + 1] * x[i] for i in range(len(FC_FEATS)))) - y
+            g[0] += e
+            for i in range(len(FC_FEATS)):
+                g[i + 1] += e * x[i]
+        for j in range(len(w)):
+            w[j] = max(-3.0, min(3.0, w[j] - 0.2 * (g[j] / n + 0.1 * (w[j] - w0[j]))))
+    return dict(zip(keys, w))
+
+
+def _brier(w: dict, rows: list) -> float:
+    return sum((_sigm(w["b"] + sum(w[k] * v for k, v in zip(FC_FEATS, x))) - y) ** 2 for x, y in rows) / len(rows)
+
+
+def fc_refit(tf: TF):
+    """Learn the weights from recorded results; keep them only if they beat the prior on the newest 20% (not used for fitting)."""
+    data = [(r[0], r[2]) for r in list(tf.fc_train)[-4000:]]
+    if len(data) < FC_MIN_FIT:
+        tf.fc_info = {"mode": "prior", "n_fit": len(data), "at": int(time.time()), "note": f"ще мало даних ({len(data)}/{FC_MIN_FIT})"}
+        return
+    cut = int(len(data) * 0.8)
+    train, hold = data[:cut], data[cut:]
+    cand = _fc_fit(train, FC_PRIOR)
+    b_new, b_old = _brier(cand, hold), _brier(FC_PRIOR, hold)
+    if b_new <= b_old:
+        tf.fc_w = cand
+        tf.fc_info = {"mode": "learned", "n_fit": len(train), "at": int(time.time()),
+                      "note": f"перевірка на нових даних: помилка {b_new:.3f} проти {b_old:.3f} у початкової моделі"}
+    else:
+        tf.fc_w = dict(FC_PRIOR)
+        tf.fc_info = {"mode": "prior", "n_fit": len(train), "at": int(time.time()),
+                      "note": f"навчена модель не краща на нових даних ({b_new:.3f} проти {b_old:.3f}), лишаю початкову"}
+
+
+async def fc_fit_loop():
+    await asyncio.sleep(30)
+    while True:
+        for tf in TFS.values():
+            try:
+                await asyncio.to_thread(fc_refit, tf)
+                await asyncio.to_thread(fc_save, tf)
+            except Exception as e:
+                logger.warning(f"forecast fit error: {e}")
+        await asyncio.sleep(600)
+
+
+async def api_forecast_stats(request):
+    tf = _tf_from(request)
+    rows = list(tf.fc_train)
+    out = {"n": len(rows), "mode": tf.fc_info.get("mode", "prior"), "note": tf.fc_info.get("note", ""), "rel": [], "brier": None}
+    for lo in (0.5, 0.6, 0.7, 0.8, 0.9):
+        hi = lo + 0.1 if lo < 0.9 else 1.01
+        grp = [r for r in rows if lo <= max(r[1], 1 - r[1]) < hi]
+        if grp:
+            hits = sum(1 for r in grp if (r[1] >= 0.5) == (r[2] == 1))
+            out["rel"].append({"lo": int(lo * 100), "hi": int(round(min(hi, 1.0) * 100)), "n": len(grp),
+                               "pred": round(sum(max(r[1], 1 - r[1]) for r in grp) / len(grp) * 100, 1),
+                               "hit": round(hits / len(grp) * 100, 1)})
+    both = [r for r in rows if r[3] is not None]
+    if len(both) >= 30:
+        out["brier"] = {"n": len(both),
+                        "bot": round(sum((r[1] - r[2]) ** 2 for r in both) / len(both), 4),
+                        "model": round(sum((_sigm(r[0][0]) - r[2]) ** 2 for r in both) / len(both), 4),
+                        "market": round(sum((r[3] - r[2]) ** 2 for r in both) / len(both), 4)}
+    return JSONResponse(out)
+
+
+# ====================== Market-price gate: no signals when Polymarket has already decided ======================
+# A signal is only useful while the market is still unsure. When the side already costs 95-99c the bet pays ~1-5c
+# and one loss wipes out dozens of wins, so such a signal is held back (and released if the price comes back down).
+SIGNAL_CFG_FILE = os.getenv("SIGNAL_CFG_FILE", "signal_cfg.json")
+sig_cfg = {"min_mkt": int(os.getenv("SIGNAL_MIN_MKT", "70")),      # cents; 0 = no lower limit
+           "max_mkt": int(os.getenv("SIGNAL_MAX_MKT", "99")),      # cents; 0 = no upper limit
+           "value_only": False,                                    # show ONLY "market is wrong" signals
+           "v_max_ask": 15,                                        # cents: the side must cost at most this
+           "v_min_edge": 30}                                       # percentage points: model probability - price - fee
+
+
+def sig_cfg_save():
+    try:
+        with open(SIGNAL_CFG_FILE, "w") as f:
+            json.dump(sig_cfg, f)
+    except Exception as e:
+        logger.warning(f"signal cfg save failed: {e}")
+
+
+def sig_cfg_load():
+    try:
+        with open(SIGNAL_CFG_FILE) as f:
+            d = json.load(f)
+        for k in ("min_mkt", "max_mkt"):
+            if d.get(k) is not None:
+                sig_cfg[k] = max(0, min(99, int(float(d[k]))))
+        if d.get("value_only") is not None:
+            sig_cfg["value_only"] = bool(d["value_only"])
+        if d.get("v_max_ask") is not None:
+            sig_cfg["v_max_ask"] = max(1, min(50, int(float(d["v_max_ask"]))))
+        if d.get("v_min_edge") is not None:
+            sig_cfg["v_min_edge"] = max(5, min(95, int(float(d["v_min_edge"]))))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"signal cfg load failed: {e}")
+
+
+sig_cfg_load()
+
+
+async def _mkt_ask_once(client: httpx.AsyncClient, coin: str, side: str, start_unix: int, tf: TF) -> Optional[float]:
+    """Best ask (0..1) of the side right now. 1.0 = nothing left to buy below 99c (market decided).
+    None = unknown (network / market not found): never blocks a signal."""
+    try:
+        meta = await paper_market_meta(client, f"{coin.lower()}-updown-{tf.key}-{start_unix}")
+        if not meta or not meta[0]:
+            return None
+        want = "up" if side == "UP" else "down"
+        token = next((t for t, o in meta[1].items() if o.lower() == want), None)
+        if not token:
+            return None
+        r = await client.get("https://clob.polymarket.com/book", params={"token_id": token}, timeout=3.0)
+        book = r.json()
+        if r.status_code != 200 or not isinstance(book, dict) or "asks" not in book:
+            return None
+        asks = []
+        for x in (book.get("asks") or []):
+            try:
+                pr, sz = float(x["price"]), float(x["size"])
+            except Exception:
+                continue
+            if 0 < pr <= 0.99 and sz > 0:
+                asks.append(pr)
+        return min(asks) if asks else 1.0
+    except Exception as e:
+        logger.debug(f"mkt gate price: {e}")
+        return None
+
+
+# ====================== "Market is wrong": cheap side that the price model says is almost certain ======================
+# Example: the market sells DOWN for 4c while the model gives DOWN ~100% (the price has already moved and the exchange agrees).
+# Such a ticket pays ~25x. It fires at most once per coin per window, only with the Polymarket open confirmed, only if the
+# exchange price does not disagree, and its own win/loss/ROI is tracked separately so the idea can be judged by facts.
+VALUE_ON = os.getenv("VALUE_SCAN", "true").strip().lower() == "true"
+VALUE_MIN_P = float(os.getenv("VALUE_MIN_P", "0.85"))
+VALUE_FROM = float(os.getenv("VALUE_FROM", "45"))
+
+
+async def value_scan(client: httpx.AsyncClient, symbol: str, ws: "WindowState", price: float, seconds_passed: int,
+                     start_unix: int, window_start: datetime, now_utc: datetime, tf: TF):
+    try:
+        k = tf.time_scale
+        if ws.value_sent or not ws.open_confirmed or not ws.price_to_beat:
+            return
+        if seconds_passed < VALUE_FROM * k or seconds_passed > tf.seconds - 8 * k:
+            return
+        p_up = model_prob_up(ws.price_to_beat, price, seconds_passed, ws.series, tf.seconds)
+        if p_up is None:
+            return
+        side = "UP" if p_up >= 0.5 else "DOWN"
+        p_side = p_up if side == "UP" else 1.0 - p_up
+        if p_side < VALUE_MIN_P:
+            return
+        r = ref_info(symbol, side, start_unix)
+        if r and not r.get("ok", True):
+            return
+        coin = symbol.replace("USDT", "")
+        g = ws.val_gate
+        if g is None or g[0] != side or time.monotonic() - ws.val_gate_ts >= 3.0:
+            ask = await _mkt_ask_once(client, coin, side, start_unix, tf)
+            ws.val_gate, ws.val_gate_ts = (side, ask), time.monotonic()
+        else:
+            ask = g[1]
+        if ask is None or ask < 0.01 or ask > sig_cfg["v_max_ask"] / 100.0:
+            return
+        edge = p_side - PAPER_MODEL_HAIRCUT - ask - fee_per_share(ask)
+        if edge * 100.0 < sig_cfg["v_min_edge"]:
+            return
+        ws.value_sent = True
+        lead = (price - ws.price_to_beat) / ws.price_to_beat * 1e4
+        entry = {
+            "side": side, "confidence": round(p_side, 3), "score": None, "reason": "value",
+            "lead_bps": round(lead, 2), "mode": "value", "fired_at": seconds_passed, "symbol": coin,
+            "momentum_bps": 0, "price": price, "open": ws.price_to_beat, "time": now_utc.isoformat(),
+            "window_start": window_start.isoformat(), "model_p": round(p_side, 3),
+            "mkt_price": round(ask, 3), "edge": round(edge * 100.0, 1),
+        }
+        ws.value_entry = entry
+        tf.signal_history.insert(0, entry)
+        if len(tf.signal_history) > HISTORY_KEEP:
+            del tf.signal_history[HISTORY_KEEP:]
+        if tf is TF5:
+            ctx = build_entry_ctx(symbol, side, start_unix, seconds_passed, abs(lead), tf)
+            entry["ind"] = _ind_summary(ctx)
+            spawn(paper_open(client, symbol, side, start_unix, p_side, "value", ctx))
+        logger.info(f"VALUE[{tf.key}@{seconds_passed}s] {symbol} {side} ask={ask:.3f} model={p_side:.3f} edge={edge*100:.1f}")
+    except Exception as e:
+        logger.warning(f"value scan error: {e}")
+
+
+def value_stats(history: list) -> dict:
+    """wins / losses / ROI of the "market is wrong" signals: ROI = result per share relative to what a share cost (fee included)."""
+    w = l = 0
+    pnl = cost = 0.0
+    for h in history:
+        if h.get("mode") != "value" or h.get("result") not in ("win", "loss") or h.get("mkt_price") is None:
+            continue
+        c = h["mkt_price"] + fee_per_share(h["mkt_price"])
+        cost += c
+        if h["result"] == "win":
+            w += 1
+            pnl += 1.0 - c
+        else:
+            l += 1
+            pnl -= c
+    return {"wins": w, "losses": l, "roi": round(pnl / cost * 100.0, 1) if cost else None}
+
+
+async def api_signal_cfg(request):
+    if request.method == "POST":
+        try:
+            b = await request.json()
+            for k in ("min_mkt", "max_mkt"):
+                if b.get(k) is not None:
+                    sig_cfg[k] = max(0, min(99, int(float(b[k]))))
+            if sig_cfg["max_mkt"] and sig_cfg["min_mkt"] > sig_cfg["max_mkt"]:
+                sig_cfg["min_mkt"] = sig_cfg["max_mkt"]
+            if b.get("value_only") is not None:
+                sig_cfg["value_only"] = bool(b["value_only"])
+            if b.get("v_max_ask") is not None:
+                sig_cfg["v_max_ask"] = max(1, min(50, int(float(b["v_max_ask"]))))
+            if b.get("v_min_edge") is not None:
+                sig_cfg["v_min_edge"] = max(5, min(95, int(float(b["v_min_edge"]))))
+            sig_cfg_save()
+        except Exception:
+            pass
+    return JSONResponse(dict(sig_cfg))
+
+
 # ====================== Volatility monitor ======================
 # Compares how fast the REAL Chainlink price moved over the last ~45 s with the coin's own normal level
 # (median of per-minute realized volatility over the recorded history). Ratio x1.0 = normal.
@@ -1765,23 +2325,22 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
 
     # close previous window: mark history outcomes ONLY when the window has ended
     if (ws.window_start is not None and ws.window_start != window_start
-            and ws.last_signal and ws.price_to_beat and ws.last_price):
+            and (ws.last_signal or ws.value_entry) and ws.price_to_beat and ws.last_price):
         prev_start_unix = int(ws.window_start.timestamp())
         final = await fetch_polymarket_close(client, symbol, prev_start_unix, tf)
         if final is None:
             final = twap_final_minute(ws.series, tf.seconds) or ws.last_price
         open_p = ws.price_to_beat
         actual = "UP" if final >= open_p else "DOWN"
-        predicted = ws.last_signal.get("side")
         if is5:
             paper_settle(symbol.replace("USDT", ""), prev_start_unix, actual)
         for h in signal_history:
-            if h.get("window_start") == ws.window_start.isoformat() and h.get("symbol") == symbol.replace("USDT", ""):
-                h["result"] = "win" if predicted == actual else "loss"
+            if h.get("window_start") == ws.window_start.isoformat() and h.get("symbol") == symbol.replace("USDT", "") \
+                    and h.get("result") is None:
+                h["result"] = "win" if h.get("side") == actual else "loss"
                 h["final"] = final
                 h["actual"] = actual
                 h["move"] = round(final - open_p, 6)
-                break
 
     if (ws.window_start is not None and ws.window_start != window_start
             and ws.early and ws.early.get("side") and ws.price_to_beat and ws.last_price):
@@ -1803,6 +2362,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     if ws.window_start is not None and ws.window_start != window_start and ws.calib_pending:
         pending, ws.calib_pending = ws.calib_pending, []
         spawn(calib_settle(client, symbol, int(ws.window_start.timestamp()), pending, ws.price_to_beat, tf))
+    if ws.window_start is not None and ws.window_start != window_start and ws.fc_pending:
+        fpend, ws.fc_pending = ws.fc_pending, []
+        spawn(fc_settle(client, symbol, int(ws.window_start.timestamp()), fpend, ws.price_to_beat,
+                        twap_final_minute(ws.series, tf.seconds) or ws.last_price, tf))
 
     # new window
     if ws.window_start is None or ws.window_start != window_start:
@@ -1841,6 +2404,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         tick_hist[symbol].append((time.time(), price))
         vol_update(symbol)
 
+    if FC_ON and ws.open_confirmed:
+        fc_kick(client, symbol, start_unix, tf)       # background refresh of Polymarket price / buying flow
+
     # calibration checkpoints (only with the confirmed Polymarket open, only the first tick right after the checkpoint)
     if ws.open_confirmed and ws.price_to_beat:
         for cp in tf.cps:
@@ -1857,6 +2423,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                       "ts": int(time.time()), "ask": None}
             ws.calib_pending.append(sample)
             spawn(calib_fill_ask(client, symbol, start_unix, sample, tf))
+            if FC_ON:
+                fs = fc_make_sample(symbol, ws, tf, price, seconds_passed, start_unix, cp)
+                if fs:
+                    ws.fc_pending.append(fs)
 
     # early forecast: trend of the last ~25 ticks (incl. the end of the previous window)
     if ws.early is None and seconds_passed >= 3:
@@ -1871,6 +2441,10 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     ws.series.append((round((now_utc - ws.window_start).total_seconds(), 1), price))
     ws.last_update = now_utc
 
+    if VALUE_ON:
+        await value_scan(client, symbol, ws, price, seconds_passed, start_unix, window_start, now_utc, tf)
+    if sig_cfg.get("value_only"):
+        return True            # "only market-is-wrong signals" mode: the normal signals are not produced at all
     if ws.signal_sent:
         return True
     signal, mode = None, "confirm"
@@ -1878,8 +2452,30 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         signal = generate_signal(ws.price_to_beat, price, seconds_passed, ws.prices, tf)
         if not is_strong_signal(signal):
             signal = None
-    elif EARLY_ON and seconds_passed >= tf.early_from:
-        signal, mode = early_signal(symbol, ws, price, seconds_passed, tf), "early"
+    else:
+        if STAT_EARLY_ON:
+            signal = stat_early_signal(symbol, ws, price, seconds_passed, tf)
+            if signal:
+                mode = "stat"
+        if signal is None and EARLY_ON and seconds_passed >= tf.early_from:
+            signal, mode = early_signal(symbol, ws, price, seconds_passed, tf), "early"
+    if signal and (sig_cfg.get("max_mkt", 0) > 0 or sig_cfg.get("min_mkt", 0) > 0):
+        side_g = signal["side"]
+        g = ws.mkt_gate
+        if g is None or g[0] != side_g or time.monotonic() - ws.mkt_gate_ts >= 3.0:
+            px_g = await _mkt_ask_once(client, symbol.replace("USDT", ""), side_g, start_unix, tf)
+            ws.mkt_gate, ws.mkt_gate_ts = (side_g, px_g), time.monotonic()
+        else:
+            px_g = g[1]
+        if px_g is not None:
+            c_g = px_g * 100
+            if sig_cfg["max_mkt"] > 0 and c_g > sig_cfg["max_mkt"]:
+                ws.blocked = {"side": side_g, "price": int(round(c_g)), "kind": "high", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
+                return True        # keep watching: released if the price comes back into the range before the window ends
+            if sig_cfg["min_mkt"] > 0 and c_g < sig_cfg["min_mkt"]:
+                ws.blocked = {"side": side_g, "price": int(round(c_g)), "kind": "low", "lo": sig_cfg["min_mkt"], "hi": sig_cfg["max_mkt"]}
+                return True
+    ws.blocked = None
     if signal:
         ws.signal_sent = True
         entry = {
@@ -1896,6 +2492,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         p_up = model_prob_up(ws.price_to_beat, price, seconds_passed, ws.series, tf.seconds)
         p_side = None if p_up is None else (p_up if signal["side"] == "UP" else 1.0 - p_up)
         entry["model_p"] = round(p_side, 3) if p_side is not None else None
+        fcx = fc_forecast(symbol, ws, tf, price, seconds_passed, start_unix)
+        if fcx and fcx.get("exp") is not None:
+            entry["exp_move"], entry["exp_bps"], entry["p_up"] = fcx["exp"], fcx["exp_bps"], fcx["p_up"]
         ws.last_signal = entry
         signal_history.insert(0, entry)
         if is5:            # virtual wallets (and live, via wallet 1) trade only 5m signals
@@ -2018,6 +2617,9 @@ async def api_status(request):
             "model_p_up": (lambda p: round(p, 3) if p is not None else None)(model_prob_up(ws.price_to_beat, current, seconds_passed, ws.series, tf.seconds)),
             "source": ws.source,
             "flip": _flip_info(symbol, ws, current, lead, time_left),
+            "blocked": (ws.blocked if not ws.signal_sent else None),
+            "value": ({k: ws.value_entry[k] for k in ("side", "mkt_price", "model_p", "edge", "fired_at")} if ws.value_entry else None),
+            "forecast": fc_forecast(symbol, ws, tf, current, seconds_passed, int(window_start.timestamp())),
             "ref": ref_info(symbol, (ws.last_signal or {}).get("side") if ws.signal_sent else live.get("side"),
                             int(window_start.timestamp())),
             "stale": bool(ws.last_error),
@@ -2053,9 +2655,15 @@ async def api_status(request):
         "window": tf.seconds,
         "error": tf.error,
         "vol": _vol_payload(),
+        "sig_cfg": dict(sig_cfg),
         "chainlink_live": {k.replace("USDT",""): v for k,v in live_chainlink.items()},
         "markets": markets,
         "history": signal_history[:HISTORY_KEEP],
+        "value_stats": value_stats(signal_history),
+        "stat_stats": {
+            "wins": sum(1 for h in signal_history if h.get("mode") == "stat" and h.get("result") == "win"),
+            "losses": sum(1 for h in signal_history if h.get("mode") == "stat" and h.get("result") == "loss"),
+        },
         "early_stats": {
             "wins": sum(1 for e in early_history if e["result"] == "win"),
             "losses": sum(1 for e in early_history if e["result"] == "loss"),
@@ -2101,7 +2709,7 @@ header{display:flex;justify-content:space-between;align-items:center;margin-bott
 h1{font-size:1.15rem;font-weight:700}
 .badge{font-size:.72rem;background:#1c1c1f;color:var(--muted);padding:4px 10px;border-radius:999px;border:1px solid var(--border)}
 .badge.ok{color:var(--up);border-color:rgba(34,197,94,.3)}
-.top{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.top{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin-bottom:14px}
 .ac{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px 14px}
 .an{font-size:.72rem;color:var(--muted)}.ap{font-size:1.05rem;font-weight:700;font-variant-numeric:tabular-nums}
 .ach{font-size:.78rem;font-weight:600}.pos{color:var(--up)}.neg{color:var(--down)}
@@ -2123,8 +2731,8 @@ h1{font-size:1.15rem;font-weight:700}
 .hrow{display:grid;grid-template-columns:60px 40px 30px 40px 1fr;gap:4px;padding:7px 0;border-bottom:1px solid var(--border);font-size:.78rem;align-items:center}
 .stats{display:flex;gap:12px;font-size:.78rem;color:var(--muted);margin-bottom:8px;flex-wrap:wrap}
 .stats b{color:var(--text)}
-.ctabs{display:flex;gap:6px;margin-bottom:10px}
-.ctabs button{flex:1;background:#1c1c1f;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 0;font-size:.78rem;font-weight:600}
+.ctabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.ctabs button{flex:1 1 44px;background:#1c1c1f;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 0;font-size:.78rem;font-weight:600}
 .ctabs button.on{color:var(--text);border-color:var(--accent)}
 .cnums{display:flex;gap:18px;margin-bottom:8px}
 .cnums small{display:block;font-size:.68rem;color:var(--muted)}
@@ -2193,7 +2801,7 @@ header{padding-right:52px}
       <div class="prow"><label>Назва</label><input class="inp" id="pname" maxlength="24" type="text"></div>
       <div class="prow" style="justify-content:space-between"><span>Торгувати віртуально</span><button class="pbtn" id="pen">ВИМК</button></div>
       <div style="font-size:.72rem;color:var(--muted);margin-bottom:6px">Монети, якими торгувати:</div>
-      <div class="ctabs" id="pcoins"><button data-c="BTC">BTC</button><button data-c="ETH">ETH</button><button data-c="SOL">SOL</button><button data-c="XRP">XRP</button></div>
+      <div class="ctabs" id="pcoins"><button data-c="BTC">BTC</button><button data-c="ETH">ETH</button><button data-c="SOL">SOL</button><button data-c="XRP">XRP</button><button data-c="DOGE">DOGE</button><button data-c="BNB">BNB</button><button data-c="HYPE">HYPE</button></div>
       <div class="prow"><label>Ставка</label><select class="inp" id="pmode" style="flex:1.2"><option value="usd">$ фіксована (завжди та сама)</option><option value="pct">% від рахунку</option><option value="kelly">Kelly (% від повного)</option></select><input class="inp" id="pval" type="number" inputmode="decimal" style="flex:1"></div>
       <div style="font-size:.72rem;color:var(--muted);margin:10px 0 2px">Фільтри входу (0 = вимкнено):</div>
       <div class="prow"><label>Мін. edge %</label><input class="inp" id="pedge" type="number" inputmode="decimal"></div>
@@ -2210,13 +2818,14 @@ header{padding-right:52px}
   </div>
 </div>
 <div class="sheet" id="vchart">
-  <div class="ctabs" id="ktabs"><button data-s="BTC">BTC</button><button data-s="ETH">ETH</button><button data-s="SOL">SOL</button><button data-s="XRP">XRP</button></div>
+  <div class="ctabs" id="ktabs"><button data-s="BTC">BTC</button><button data-s="ETH">ETH</button><button data-s="SOL">SOL</button><button data-s="XRP">XRP</button><button data-s="DOGE">DOGE</button><button data-s="BNB">BNB</button><button data-s="HYPE">HYPE</button></div>
   <div id="tvbox" style="flex:1;min-height:0;margin-bottom:8px;border-radius:12px;overflow:hidden;background:#0b0b0c"></div>
   <div style="font-size:.68rem;color:var(--muted);margin-bottom:8px">TradingView · Bitstamp, 5 хв. Це не Chainlink: ціна може відрізнятись на кілька bps від тієї, за якою рахується Polymarket.</div>
 </div>
 <nav class="bnav"><button id="nv1" class="on">📈<span>Сигнали</span></button><button id="nv6">⏱️<span>15 хв</span></button><button id="nv4">💰<span>Віртуал</span></button><button id="nv5">📊<span>Графік</span></button></nav>
 <script>
-const S=["BTC","ETH","SOL","XRP"];
+const S=["BTC","ETH","SOL","XRP","DOGE","BNB","HYPE"];
+const dp=n=>n==="XRP"?4:(n==="DOGE"?5:(n==="HYPE"?3:2));
 function f(n,d=2){return n==null?"—":Number(n).toFixed(d)}
 // two views share the same code: "" = 5m (main page), "15" = 15m sheet. Element ids carry the suffix.
 const VS={"":{cs:"BTC",cm:"c",d:null,thr:"6",tf:"5m"},"15":{cs:"BTC",cm:"c",d:null,thr:"6",tf:"15m"}};
@@ -2234,7 +2843,7 @@ function drawChart(d,sx){
   const m=d.markets[n];
   if(!m||!m.series||m.series.length<2){box.innerHTML="<div style='color:var(--muted);font-size:.85rem'>Збираю дані…</div>";return}
   const WS=d.window||300,NC=Math.round(WS/60);
-  const dec=n==="XRP"?4:2,ser=m.series,open=m.open,last=ser[ser.length-1][1];
+  const dec=dp(n),ser=m.series,open=m.open,last=ser[ser.length-1][1];
   E("cpb",sx).textContent="$"+f(open,dec);
   const pn=E("cpn",sx);pn.textContent="$"+f(last,dec);pn.style.color=last>=open?"var(--up)":"var(--down)";
   const tw=E("ctw",sx);if(m.twap60!=null){tw.textContent="$"+f(m.twap60,dec);tw.style.color=m.twap60>=open?"var(--up)":"var(--down)"}else{tw.textContent="—"}
@@ -2326,28 +2935,44 @@ function render(d,sx){
     if(d.error){badge.textContent=d.error;badge.className="badge"}
     else{badge.textContent="live · "+(d.seconds_passed||0)+"s";badge.className="badge ok"}
   }
+  const vb=E("vonly",sx),va=E("vask",sx),ve=E("vedge",sx);
+  if(vb&&d.sig_cfg){
+    vb.textContent="💎 Тільки «ринок помиляється»: "+(d.sig_cfg.value_only?"УВІМК":"ВИМК");
+    vb.className="pbtn"+(d.sig_cfg.value_only?" on":"");
+    if(va&&document.activeElement!==va)va.value=d.sig_cfg.v_max_ask;
+    if(ve&&document.activeElement!==ve)ve.value=d.sig_cfg.v_min_edge;
+  }
+  const smx=E("smax",sx),smn=E("smin",sx);
+  if(smx&&d.sig_cfg&&document.activeElement!==smx)smx.value=d.sig_cfg.max_mkt;
+  if(smn&&d.sig_cfg&&document.activeElement!==smn)smn.value=d.sig_cfg.min_mkt;
   E("tmr",sx).textContent=(d.time_left||0)+"s left · conf@"+d.confirm_at+"s"+(sx&&d.error?" · "+d.error:"");
   let top="";
   for(const n of S){
     const m=d.markets[n];
-    if(!m||m.status==="waiting"){top+=`<div class="ac"><div class="an">${n}</div><div class="ap">—</div></div>`;continue}
+    if(!m)continue;
+    if(m.status==="waiting"){top+=`<div class="ac"><div class="an">${n}</div><div class="ap">—</div></div>`;continue}
     const c=m.lead_bps>=0?"pos":"neg";
-    top+=`<div class="ac"><div class="an">${n} · ${m.source||""}</div><div class="ap">$${f(m.current,n==="XRP"?4:2)}</div><div class="ach ${c}">${m.lead_bps>=0?"+":""}${m.lead_bps} bps</div></div>`;
+    top+=`<div class="ac"><div class="an">${n} · ${m.source||""}</div><div class="ap">$${f(m.current,dp(n))}</div><div class="ach ${c}">${m.lead_bps>=0?"+":""}${m.lead_bps} bps</div></div>`;
   }
   E("top",sx).innerHTML=top;
   let body="",anyFlip=false;
   const now=Math.floor(new Date(d.server_time).getTime()/1000);
   for(const n of S){
     const m=d.markets[n];
-    if(!m||m.status==="waiting"){body+=`<div class="mrow"><div>${n}</div><div>—</div><div>—</div><div class="bs bw">…</div></div>`;continue}
-    let sh=`<span class="bs bw">очікування</span>`;
-    if(m.stale){
+    if(!m)continue;
+    if(m.status==="waiting"){body+=`<div class="mrow"><div>${n}</div><div>—</div><div>—</div><div class="bs bw">…</div></div>`;continue}
+    let sh=(d.sig_cfg&&d.sig_cfg.value_only)?`<span class="bs bw">💎 шукаю</span>`:`<span class="bs bw">очікування</span>`;
+    if(m.value){
+      sh=`<span class="bs ${m.value.side==="UP"?"bu":"bd"}">💎 ${m.value.side==="UP"?"ВГОРУ":"ВНИЗ"} ${Math.round(m.value.mkt_price*100)}¢</span>`;
+    }else if(m.stale){
       sh=`<span class="bs bw" title="Chainlink не оновлюється, чекаю на перепідключення">нема даних</span>`;
     }else if(m.signal_sent&&m.signal){
       const s=m.signal.side;
       const sc=m.signal.score?` ${m.signal.score}/3`:"";
-      const cf=m.signal.mode==="early"?"ранній":(m.signal.confidence*100).toFixed(0)+"%";
+      const cf=m.signal.mode==="early"?"ранній":(m.signal.mode==="stat"?"⏱ ":"")+(m.signal.confidence*100).toFixed(0)+"%";
       sh=`<span class="bs ${s==="UP"?"bu":"bd"}">${s==="UP"?"ВГОРУ":"ВНИЗ"} ${cf}${sc}${m.signal.model_p!=null?` · P${Math.round(m.signal.model_p*100)}`:""}</span>`;
+    }else if(m.blocked){
+      sh=`<span class="bs bw" title="Сигнал готовий, але ціна ${m.blocked.price}¢ поза діапазоном ${m.blocked.lo}–${m.blocked.hi}¢">${m.blocked.price}¢ ${m.blocked.kind==="low"?"< "+m.blocked.lo:"> "+m.blocked.hi}¢ · пропуск</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_side){
       sh=`<span class="bs bw">${m.live_side} ~${(m.live_confidence*100).toFixed(0)}%${m.model_p_up!=null?` · P${Math.round((m.live_side==="UP"?m.model_p_up:1-m.model_p_up)*100)}`:""}</span>`;
     }else if(d.seconds_passed>=d.confirm_at&&m.live_reason){
@@ -2356,13 +2981,28 @@ function render(d,sx){
     }else if(m.early&&m.early.side){
       sh=`<span class="bs bw" title="ранній прогноз, низька впевненість">ранній ${m.early.side==="UP"?"↑":"↓"}</span>`;
     }
-    body+=`<div class="mrow"><div style="font-weight:600">${n}</div><div>${f(m.open,n==="XRP"?4:2)}</div><div>${f(m.current,n==="XRP"?4:2)}</div><div>${sh}</div></div>`;
+    body+=`<div class="mrow"><div style="font-weight:600">${n}</div><div>${f(m.open,dp(n))}</div><div>${f(m.current,dp(n))}</div><div>${sh}</div></div>`;
     if(m.ref&&!m.ref.ok&&!m.stale){
       body+=`<div style="font-size:.74rem;line-height:1.4;margin:-2px 0 8px;padding:0 4px;color:#f97316">⚠ ${n}: ${escH(m.ref.reason)} (Coinbase). Ціна на біржі іде проти прогнозу.</div>`;
     }
+    if(m.value){
+      body+=`<div style="font-size:.78rem;line-height:1.4;margin:-2px 0 8px;padding:0 4px;color:var(--up)">💎 <b>${n}: ринок помиляється.</b> ${m.value.side==="UP"?"ВГОРУ":"ВНИЗ"} за ${Math.round(m.value.mkt_price*100)}¢, модель ${Math.round(m.value.model_p*100)}%, edge +${m.value.edge}% (сигнал на ${m.value.fired_at} с).</div>`;
+    }
+    const fc=m.forecast;
+    if(fc&&!m.stale){
+      const up=Math.round(fc.p_up*100),dn=100-up,pt=fc.parts||{};
+      const bits=[];
+      if(pt.model!=null)bits.push("модель "+Math.round(pt.model*100)+"%");
+      if(pt.market!=null)bits.push("ринок "+Math.round(pt.market*100)+"%");
+      if(pt.ref!=null)bits.push("біржа "+(pt.ref>=0?"+":"")+pt.ref+" bps");
+      if(pt.flow!=null)bits.push("потік "+pt.flow+"% ▲");
+      if(pt.vol!=null)bits.push("волат. ×"+pt.vol);
+      if(pt.sigma_bps!=null)bits.push("до кінця ±"+pt.sigma_bps+" bps");
+      body+=`<div style="margin:-2px 0 8px;padding:0 4px"><div style="display:flex;justify-content:space-between;font-size:.78rem"><span><b>${n}</b> прогноз: <b style="color:var(--up)">▲ ${up}%</b> / <b style="color:var(--down)">▼ ${dn}%</b></span><span style="color:var(--muted);font-size:.68rem">${fc.mode==="learned"?"навчений":"попередній"}</span></div><div style="display:flex;height:5px;border-radius:3px;overflow:hidden;margin:3px 0"><div style="width:${up}%;background:var(--up)"></div><div style="width:${dn}%;background:var(--down)"></div></div>${fc.exp!=null?`<div style="font-size:.78rem;margin:2px 0;color:${fc.exp>=0?"var(--up)":"var(--down)"}"><b>${fc.exp>=0?"підніметься":"опуститься"} на ~${f(Math.abs(fc.exp),dp(n))}</b> <span style="font-weight:400">(${fc.exp_bps>=0?"+":""}${fc.exp_bps} bps від open)</span></div>`:""}<div style="font-size:.68rem;color:var(--muted);line-height:1.4">${bits.join(" · ")}</div></div>`;
+    }
     const fl=m.flip;
     if(fl&&!m.stale){
-      const dir=fl.leader==="UP"?"ВНИЗ":"ВГОРУ",dec=n==="XRP"?4:2;
+      const dir=fl.leader==="UP"?"ВНИЗ":"ВГОРУ",dec=dp(n);
       let t="";
       if(fl.signal_side&&fl.signal_side!==fl.leader)t+=`<b class="neg">Ціна вже по інший бік від open — прогноз зараз програє.</b> `;
       if(fl.samples){
@@ -2376,6 +3016,10 @@ function render(d,sx){
     }
   }
   if(anyFlip)body+=`<div style="font-size:.68rem;color:var(--muted);margin-top:4px">Це підрахунок фактичних тіків Chainlink, які записав бот, а не прогноз: розворот можливий, поки вікно не закрилось.</div>`;
+  const vs=d.value_stats||{wins:0,losses:0,roi:null},vst=vs.wins+vs.losses;
+  body+=`<div style="font-size:.74rem;color:var(--muted);margin-top:10px;line-height:1.4">💎 «Ринок помиляється»: <b>${vs.wins}</b> виграло / <b>${vs.losses}</b> програло${vst?` · ROI <b style="color:${vs.roi>=0?"var(--up)":"var(--down)"}">${vs.roi>=0?"+":""}${vs.roi}%</b>`:" · поки не було"}</div>`;
+  const ss=d.stat_stats||{wins:0,losses:0},stt=ss.wins+ss.losses;
+  body+=`<div style="font-size:.74rem;color:var(--muted);margin-top:10px;line-height:1.4">⏱ Сигнали раніше за звичайні (лише коли твоя статистика доводить прибутковість цієї секунди й відриву): <b>${ss.wins}</b> / <b>${ss.losses}</b>${stt?` · ${(ss.wins/stt*100).toFixed(0)}%`:" · поки не було"}</div>`;
   const es=d.early_stats||{wins:0,losses:0},et=es.wins+es.losses;
   body+=`<div style="font-size:.74rem;color:var(--muted);margin-top:10px;line-height:1.4">Ранній прогноз (одразу на старті вікна, низька впевненість, окрема статистика): <b>${es.wins}</b> / <b>${es.losses}</b>${et?` · ${(es.wins/et*100).toFixed(0)}%`:""}</div>`;
   E("mkt",sx).innerHTML=body;
@@ -2395,13 +3039,30 @@ function render(d,sx){
       const rc=e.result==="win"?"pos":e.result==="loss"?"neg":"";
       const sc=e.score?` ${e.score}/3`:"";
       const mv=e.move==null?null:e.move;
-      x+=`<div class="hrow"><div>${t}</div><div>${e.symbol||"—"}</div><div style="color:${e.side==="UP"?"var(--up)":"var(--down)"}">${e.side==="UP"?"↑":"↓"}</div><div>${e.mode==="early"?"ранній":(e.confidence*100).toFixed(0)+"%"+sc}${e.mkt_price!=null?` <span style="color:var(--muted)">${Math.round(e.mkt_price*100)}¢</span>`:""}</div><div class="${mv==null?"":mv>=0?"pos":"neg"}">${mv==null?"…":(mv>=0?"+":"-")+Math.abs(mv).toFixed(e.symbol==='XRP'?4:2)} <span class="${rc}">${res}</span></div></div>`;
+      x+=`<div class="hrow"><div>${t}</div><div>${e.symbol||"—"}</div><div style="color:${e.side==="UP"?"var(--up)":"var(--down)"}">${e.side==="UP"?"↑":"↓"}</div><div>${e.mode==="early"?"ранній":(e.mode==="stat"?"⏱ ":(e.mode==="value"?"💎 ":""))+(e.confidence*100).toFixed(0)+"%"+sc}${e.mkt_price!=null?` <span style="color:var(--muted)">${Math.round(e.mkt_price*100)}¢</span>`:""}</div><div class="${mv==null?"":mv>=0?"pos":"neg"}">${mv==null?"…":(mv>=0?"+":"-")+Math.abs(mv).toFixed(dp(e.symbol))} <span class="${rc}">${res}</span>${e.exp_move!=null?`<div style="color:var(--muted);font-size:.64rem">очік. ${e.exp_move>=0?"+":"-"}${Math.abs(e.exp_move).toFixed(dp(e.symbol))}</div>`:""}</div></div>`;
     }
     E("hist",sx).innerHTML=x;
   }
 }
+async function loadFc(sx){
+  try{
+    const d=await(await fetch("/api/forecast_stats?tf="+VS[sx].tf)).json();
+    E("fcn",sx).textContent=d.n+" записів · "+(d.mode==="learned"?"модель навчена":"початкова модель");
+    let h="<div style='display:grid;grid-template-columns:1fr .9fr 1fr 1fr;gap:4px;color:var(--muted);font-size:.68rem;margin:6px 0 2px'><div>Впевненість</div><div>Прогнозів</div><div>Очікувано</div><div>Справдилось</div></div>";
+    for(const r of d.rel){
+      const few=r.n<30,gap=r.hit-r.pred;
+      const col=few?"var(--muted)":(gap<-5?"var(--down)":"inherit");
+      h+="<div style='display:grid;grid-template-columns:1fr .9fr 1fr 1fr;gap:4px;padding:3px 0;border-top:1px solid #1f1f22;color:"+col+"'><div>"+r.lo+"–"+r.hi+"%</div><div>"+r.n+"</div><div>"+r.pred.toFixed(0)+"%</div><div>"+r.hit.toFixed(0)+"%</div></div>";
+    }
+    if(!d.rel.length)h+="<div style='color:var(--muted);margin-top:6px'>Збираю дані: перші результати через кілька вікон, надійно після доби роботи.</div>";
+    if(d.brier)h+="<div style='color:var(--muted);font-size:.72rem;margin-top:8px'>Помилка (менше = краще), "+d.brier.n+" прогнозів: бот <b>"+d.brier.bot+"</b> · лише модель ціни "+d.brier.model+" · ринок "+d.brier.market+"</div>";
+    if(d.note)h+="<div style='color:var(--muted);font-size:.68rem;margin-top:4px'>"+escH(d.note)+"</div>";
+    E("fcrel",sx).innerHTML=h;
+  }catch(e){}
+}
 async function loadCal(sx){
   sx=sx||"";const V=VS[sx];
+  loadFc(sx);
   try{
     const d=await(await fetch("/api/calib?tf="+V.tf)).json();
     document.querySelectorAll("#calThr"+sx+" button").forEach(b=>{b.className=b.dataset.t===V.thr?"on":""});
@@ -2426,6 +3087,16 @@ document.getElementById("vfab").onclick=()=>document.getElementById("vpop").clas
 document.getElementById("vclose").onclick=()=>document.getElementById("vpop").classList.remove("open");
 document.getElementById("vpop").onclick=e=>{if(e.target.id==="vpop")e.target.classList.remove("open")};
 for(const sx of ["","15"]){
+  const post=o=>fetch("/api/signal_cfg",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
+  E("vonly",sx).onclick=function(){post({value_only:!(VS[sx].d&&VS[sx].d.sig_cfg&&VS[sx].d.sig_cfg.value_only)}).then(()=>refresh(sx))};
+  E("vask",sx).onchange=function(){const v=Math.max(1,Math.min(50,parseInt(this.value,10)||15));this.value=v;post({v_max_ask:v})};
+  E("vedge",sx).onchange=function(){const v=Math.max(5,Math.min(95,parseInt(this.value,10)||30));this.value=v;post({v_min_edge:v})};
+  for(const k of ["min","max"]){
+    E("s"+k,sx).onchange=function(){
+      const v=Math.max(0,Math.min(99,parseInt(this.value,10)||0));this.value=v;
+      fetch("/api/signal_cfg",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(k==="min"?{min_mkt:v}:{max_mkt:v})});
+    };
+  }
   E("ctabs",sx).onclick=function(e){const s=e.target.dataset&&e.target.dataset.s;if(s){VS[sx].cs=s;if(VS[sx].d)drawChart(VS[sx].d,sx)}};
   E("cmode",sx).onclick=function(e){const s=e.target.dataset&&e.target.dataset.m;if(s){VS[sx].cm=s;if(VS[sx].d)drawChart(VS[sx].d,sx)}};
   E("calThr",sx).onclick=function(e){const t=e.target.dataset&&e.target.dataset.t;if(t!==undefined&&t!==""){VS[sx].thr=t;loadCal(sx)}};
@@ -2580,7 +3251,7 @@ for(const sx of ["","15"]){
     fillCfg(d.config);drawWT(d.wallets);drawAcc(d);
   };
   let csym='BTC',cbuilt='';
-  const TVS={BTC:'BITSTAMP:BTCUSD',ETH:'BITSTAMP:ETHUSD',SOL:'BITSTAMP:SOLUSD',XRP:'BITSTAMP:XRPUSD'};
+  const TVS={BTC:'BITSTAMP:BTCUSD',ETH:'BITSTAMP:ETHUSD',SOL:'BITSTAMP:SOLUSD',XRP:'BITSTAMP:XRPUSD',DOGE:'COINBASE:DOGEUSD',BNB:'BINANCE:BNBUSDT',HYPE:'BYBIT:HYPEUSDT'};
   function loadChart(){
     document.querySelectorAll('#ktabs button').forEach(x=>{x.className=x.dataset.s===csym?'on':''});
     if(cbuilt===csym)return;
@@ -2626,12 +3297,17 @@ loadCal();setInterval(loadCal,30000);
 _PANELS = r"""<div class="top" id="top@@"></div>
 <div class="panel">
   <div class="pt"><span>Ринки</span><span id="tmr@@"></span></div>
+  <div class="prow" style="margin:2px 0 4px"><label style="flex:1">Сигнал лише якщо ринок від</label><input class="inp" id="smin@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><label style="min-width:26px;text-align:center">до</label><input class="inp" id="smax@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin-left:6px">¢</span></div>
+  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-bottom:8px">Ціна потрібної сторони на Polymarket має бути в цьому діапазоні, інакше сигнал тримається. Якщо ціна до кінця вікна потрапить у діапазон, сигнал з'явиться. 0 = без обмеження з того боку.</div>
+  <div style="margin:8px 0 4px"><button id="vonly@@" class="pbtn" style="width:100%;padding:9px;border-radius:10px">💎 Тільки «ринок помиляється»: ВИМК</button></div>
+  <div class="prow" style="margin:2px 0 4px"><label style="flex:1">Сторона коштує до</label><input class="inp" id="vask@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin:0 8px 0 6px">¢</span><label style="flex:1">edge від</label><input class="inp" id="vedge@@" type="number" inputmode="numeric" style="max-width:56px;flex:none"><span style="color:var(--muted);font-size:.8rem;margin-left:6px">%</span></div>
+  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-bottom:8px">💎 = ринок продає сторону дешево (наприклад, 4¢), а модель ціни вважає її майже певною (від 85%), біржа не заперечує. Такий квиток платить у десятки разів. Сигнал з'являється один раз на вікно. Увімкнений режим «тільки 💎» ховає усі звичайні сигнали. Нижче видно, скільки таких виграло і який ROI: дешеві квитки часто програють, тому дивись на факти, а не на окремий приклад.</div>
   <div class="mrow h"><div>Актив</div><div>Open</div><div>Now</div><div>Сигнал</div></div>
   <div id="mkt@@"></div>
 </div>
 <div class="panel">
   <div class="pt"><span>Графік @T@ (Chainlink / Polymarket)</span><span id="cwin@@"></span></div>
-  <div class="ctabs" id="ctabs@@"><button data-s="BTC">BTC</button><button data-s="ETH">ETH</button><button data-s="SOL">SOL</button><button data-s="XRP">XRP</button></div>
+  <div class="ctabs" id="ctabs@@"><button data-s="BTC">BTC</button><button data-s="ETH">ETH</button><button data-s="SOL">SOL</button><button data-s="XRP">XRP</button><button data-s="DOGE">DOGE</button><button data-s="BNB">BNB</button><button data-s="HYPE">HYPE</button></div>
   <div class="ctabs" id="cmode@@"><button data-m="c">Свічки 1хв</button><button data-m="l">Лінія</button></div>
   <div class="cnums"><div><small>Price to beat</small><b id="cpb@@">—</b></div><div><small>Поточна ціна</small><b id="cpn@@">—</b></div><div><small>TWAP 60с</small><b id="ctw@@">—</b></div></div>
   <div id="chart@@"></div>
@@ -2642,6 +3318,11 @@ _PANELS = r"""<div class="top" id="top@@"></div>
   <div class="hrow" style="color:var(--muted);font-size:.65rem"><div>Час</div><div>Акт</div><div>Стор</div><div>Conf</div><div>Lead</div></div>
   <div id="timing@@" style="font-size:.74rem;color:var(--muted);line-height:1.5;margin:6px 0 8px"></div>
   <div id="hist@@"></div>
+</div>
+<div class="panel">
+  <div class="pt"><span>Чи можна вірити прогнозу</span><span id="fcn@@"></span></div>
+  <div id="fcrel@@" style="font-size:.78rem"></div>
+  <div style="font-size:.68rem;color:var(--muted);line-height:1.45;margin-top:8px">«Підніметься/опуститься на ~X» це очікуване закриття вікна відносно open, яке випливає з прогнозу; реальний хід може бути й більшим, і меншим, у історії поруч видно «очік.» і фактичний хід. Єдиний прогноз ▲/▼ поєднує модель ціни, імпульс, біржу, ціну й потік на Polymarket та волатильність. Таблиця показує, як часто прогнози кожної впевненості справді справджувались. Якщо «справдилось» помітно нижче за «очікувано», прогноз завищений. Помилка (Brier): менше = краще; якщо в ринку менше, ніж у бота, ринок точніший.</div>
 </div>
 <div class="panel">
   <div class="pt"><span>Де є реальна перевага</span><span id="calN@@"></span></div>
@@ -2662,6 +3343,8 @@ async def on_startup():
     spawn(supervise("rtds", rtds_loop))
     if REF_ON:
         spawn(supervise("ref", ref_loop))
+    if FC_ON:
+        spawn(supervise("fcfit", fc_fit_loop))
     spawn(supervise("price", lambda: price_loop(TF5)))
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
@@ -2831,6 +3514,8 @@ app = Starlette(
         Route("/api/paper/reset", api_paper_reset, methods=["POST"]),
         Route("/api/live", api_live),
         Route("/api/calib", api_calib),
+        Route("/api/forecast_stats", api_forecast_stats),
+        Route("/api/signal_cfg", api_signal_cfg, methods=["GET", "POST"]),
         Route("/api/live/arm", api_live_arm, methods=["POST"]),
         Route("/health", health),
     ],
