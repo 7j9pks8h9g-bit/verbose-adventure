@@ -2453,11 +2453,16 @@ def _vol_payload() -> dict:
 
 
 # ====================== RTDS Chainlink ======================
+# Polymarket 5m Up/Down settles on Chainlink **60s TWAP**, not raw spot.
+# Subscribe to both: TWAP60 is primary for chart/signals; spot is fallback only.
 RTDS_URL = "wss://ws-live-data.polymarket.com"
-CL_FRESH_SEC = 15.0           # Chainlink tick older than this = stale -> coin is paused (no signals)
-RTDS_DEAD_SEC = 15.0          # no Chainlink price at all for this long -> reconnect
-RTDS_SYMBOL_DEAD_SEC = 30.0   # a coin that was updating and then went silent this long -> reconnect
-live_chainlink_ts: Dict[str, float] = {}   # symbol -> time.monotonic() of the last tick
+CL_FRESH_SEC = 15.0
+RTDS_DEAD_SEC = 15.0
+RTDS_SYMBOL_DEAD_SEC = 30.0
+live_chainlink_ts: Dict[str, float] = {}
+live_chainlink_spot: Dict[str, float] = {}   # raw spot (debug / fallback)
+live_twap60: Dict[str, float] = {}           # settlement feed
+live_twap60_ts: Dict[str, float] = {}
 diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": None,
               "calib": {"exact": 0, "own_ticks": 0, "dropped": 0}}
 
@@ -2465,14 +2470,17 @@ diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": N
 async def rtds_session():
     """One websocket session. Raises (-> reconnect) when the connection is dead OR silently stopped sending prices."""
     async with websockets.connect(RTDS_URL, ping_interval=None, close_timeout=5, open_timeout=10) as ws:
-        # one subscription for ALL chainlink symbols (no filters) - most reliable
-        subs = [{"topic": "crypto_prices_chainlink", "type": "*", "filters": ""}]
+        subs = [
+            {"topic": "crypto_prices_chainlink", "type": "*", "filters": ""},
+            {"topic": "crypto_prices_twap_sixty", "type": "*", "filters": ""},
+            {"topic": "crypto_prices_twap_thirty", "type": "*", "filters": ""},
+        ]
         await ws.send(json.dumps({"action": "subscribe", "subscriptions": subs}))
-        logger.info("RTDS subscribed to Chainlink prices")
+        logger.info("RTDS subscribed to Chainlink spot + TWAP60 (settlement) + TWAP30")
 
         t_conn = time.monotonic()
         last_ping = t_conn
-        last_data = t_conn          # last time a real Chainlink PRICE arrived (PONG does not count)
+        last_data = t_conn
         while True:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
@@ -2484,7 +2492,6 @@ async def rtds_session():
                 await asyncio.wait_for(ws.send("PING"), timeout=5.0)
                 last_ping = now
 
-            # watchdogs: a socket can stay "open" while the data stream is dead
             if now - last_data > RTDS_DEAD_SEC:
                 raise RuntimeError(f"no Chainlink prices for {now - last_data:.0f}s")
             for sym, ts in list(live_chainlink_ts.items()):
@@ -2499,14 +2506,12 @@ async def rtds_session():
                 continue
             if not isinstance(msg, dict):
                 continue
-            topic = msg.get("topic") or ""
-            if "chainlink" not in topic:
-                continue
+            topic = (msg.get("topic") or "").lower()
             payload = msg.get("payload") or {}
             sym = (payload.get("symbol") or "").lower()
             val = payload.get("value")
             if val is None and isinstance(payload.get("data"), list) and payload["data"]:
-                val = payload["data"][-1].get("value")  # initial snapshot
+                val = payload["data"][-1].get("value")
             if val is None:
                 continue
             usdt = SYM_FROM_CL.get(sym)
@@ -2518,11 +2523,36 @@ async def rtds_session():
                 continue
             if price <= 0:
                 continue
-            if usdt not in live_chainlink:
-                logger.info(f"RTDS first chainlink price {usdt}={price}")
-            live_chainlink[usdt] = price
-            live_chainlink_ts[usdt] = now
-            last_data = now
+
+            is_twap60 = "twap_sixty" in topic or "twap60" in topic or payload.get("window_s") == 60
+            is_twap30 = "twap_thirty" in topic or "twap30" in topic or payload.get("window_s") == 30
+            is_spot = "chainlink" in topic and not is_twap60 and not is_twap30
+
+            if is_twap60:
+                if usdt not in live_twap60:
+                    logger.info(f"RTDS first TWAP60 {usdt}={price}")
+                live_twap60[usdt] = price
+                live_twap60_ts[usdt] = now
+                # Primary live price for bot = settlement TWAP (matches Polymarket resolution)
+                live_chainlink[usdt] = price
+                live_chainlink_ts[usdt] = now
+                last_data = now
+            elif is_spot:
+                live_chainlink_spot[usdt] = price
+                # Only use spot if we have no TWAP yet
+                if usdt not in live_twap60:
+                    if usdt not in live_chainlink:
+                        logger.info(f"RTDS first spot (no TWAP yet) {usdt}={price}")
+                    live_chainlink[usdt] = price
+                    live_chainlink_ts[usdt] = now
+                    last_data = now
+            elif is_twap30:
+                last_data = now  # keep connection alive; not primary
+            else:
+                # unknown chainlink-ish topic — treat as price update
+                live_chainlink[usdt] = price
+                live_chainlink_ts[usdt] = now
+                last_data = now
 
 
 async def rtds_loop():
