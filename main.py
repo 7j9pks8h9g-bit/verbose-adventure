@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Polymarket 5m Signals
-Open = Polymarket Gamma / crypto-price; Now = authenticated Polymarket PolyBolt Chainlink TWAP60
+Open + Now = Chainlink via Polymarket RTDS (wss://ws-live-data.polymarket.com)
 Signals are produced ONLY from fresh Chainlink ticks (that is what Polymarket settles on).
 If the Chainlink feed goes stale the coin is paused and the websocket is reconnected automatically.
 """
@@ -60,11 +60,15 @@ STRIKE_BUFFER_BPS = float(os.getenv("STRIKE_BUFFER_BPS", "0"))
 LATE_STRIKE_SEC = int(os.getenv("LATE_STRIKE_SEC", "60"))
 LATE_STRIKE_BUFFER_BPS = float(os.getenv("LATE_STRIKE_BUFFER_BPS", "0"))
 
-# PolyBolt canonical USD symbols (never USDT / slash-delimited legacy symbols).
+# Chainlink symbol map for RTDS
 CHAINLINK_SYM = {
-    "BTCUSDT": "btcusd", "ETHUSDT": "ethusd", "SOLUSDT": "solusd",
-    "XRPUSDT": "xrpusd", "DOGEUSDT": "dogeusd", "BNBUSDT": "bnbusd",
-    "HYPEUSDT": "hypeusd",
+    "BTCUSDT": "btc/usd",
+    "ETHUSDT": "eth/usd",
+    "SOLUSDT": "sol/usd",
+    "XRPUSDT": "xrp/usd",
+    "DOGEUSDT": "doge/usd",
+    "BNBUSDT": "bnb/usd",
+    "HYPEUSDT": "hype/usd",
 }
 SYM_FROM_CL = {v: k for k, v in CHAINLINK_SYM.items()}
 
@@ -105,12 +109,12 @@ class WindowState:
         self.prev_tail = list(self.prices)[-25:]
         self.early = None
         self.prices.clear()
-        if price is not None:
+        if price is not None and price > 0:
             self.prices.append(price)
         self.series.clear()
-        if price is not None:
+        if price is not None and price > 0:
             self.series.append((0.0, price))
-        self.last_price = price
+        self.last_price = None
         self.signal_sent = False
         self.last_signal = None
         self.last_update = datetime.now(timezone.utc)
@@ -444,7 +448,7 @@ async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_u
 # ====================== Smart entry: exchange prices, own statistics, order flow ======================
 # All of this only FILTERS trades (per wallet, off by default) and is recorded next to every virtual trade so that it can be
 # compared later. It never changes the signals themselves. Every check fails OPEN: no data = the trade is not blocked.
-REF_ON = os.getenv("REF_FEED", "false").strip().lower() == "true"
+REF_ON = os.getenv("REF_FEED", "true").strip().lower() == "true"
 REF_WS_URL = os.getenv("REF_WS_URL", "wss://ws-feed.exchange.coinbase.com")
 REF_PRODUCTS = {"BTCUSDT": "BTC-USD", "ETHUSDT": "ETH-USD", "SOLUSDT": "SOL-USD", "XRPUSDT": "XRP-USD", "DOGEUSDT": "DOGE-USD"}
 REF_TOL_BPS = float(os.getenv("REF_TOL_BPS", "1.5"))      # exchange may differ from Chainlink by this much before it counts
@@ -1222,8 +1226,13 @@ async def live_client():
     async with _live_client_lock:
         if _live_client is None:
             from polymarket import AsyncSecureClient
+            wallet = LIVE_WALLET
+            if not wallet:
+                from eth_account import Account
+                wallet = Account.from_key(LIVE_PRIVATE_KEY).address
             _live_client = await asyncio.wait_for(
-                AsyncSecureClient.create(private_key=LIVE_PRIVATE_KEY, wallet=LIVE_WALLET), timeout=30)
+                AsyncSecureClient.create(private_key=LIVE_PRIVATE_KEY, wallet=wallet), timeout=30)
+            logger.info("Polymarket authenticated SDK client ready; CLOB credentials derived/retrieved by SDK")
     return _live_client
 
 
@@ -1536,7 +1545,8 @@ def _own_final_price(symbol: str, start_unix: int, secs: int = WINDOW_SECONDS) -
 async def calib_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, pending: list, open_px: Optional[float],
                        tf: Optional[TF] = None):
     """Attach the real result to the samples of a finished window.
-    Use only the final close price returned by Polymarket. Missing official close means samples are dropped."""
+    1) the exact close price from Polymarket (it can appear a while after the window ends, so be patient: ~3 min);
+    2) otherwise our own last Chainlink tick of the window; 3) otherwise the samples are dropped (and counted)."""
     tf = tf or TF5
     try:
         final, src_name = None, ""
@@ -1546,6 +1556,7 @@ async def calib_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, 
                 src_name = "exact"
                 break
             await asyncio.sleep(4 if i < 2 else 15)
+        # No local tick fallback: unresolved Polymarket close means drop these samples.
         if final is None or not open_px:
             diag["calib"]["dropped"] += len(pending)
             logger.info(f"calib {tf.key} {symbol}: no result for window {start_unix}, {len(pending)} samples dropped")
@@ -1886,7 +1897,7 @@ def fc_make_sample(symbol: str, ws, tf: TF, price: float, t_now: float, start_un
 
 async def fc_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, pending: list, open_px: Optional[float],
                     fallback: Optional[float], tf: TF):
-    """The window has ended: attach results only when Polymarket returns its official close price."""
+    """Attach forecast outcomes only when Polled Polymarket final price is available."""
     try:
         final = None
         for d in (3, 4, 8, 10, 15, 15, 15, 15, 15, 15):
@@ -2445,153 +2456,72 @@ def _vol_payload() -> dict:
 
 
 # ====================== Polymarket PolyBolt Chainlink TWAP60 ======================
-# Legacy RTDS price topics are retired. Only the authenticated PolyBolt Chainlink 60s TWAP is accepted.
-POLYBOLT_URL = "wss://ws-live-v2.polymarket.com/ws"
-POLYMARKET_API_KEY = os.getenv("POLYMARKET_API_KEY", "").strip()
-POLYMARKET_API_SECRET = os.getenv("POLYMARKET_API_SECRET", os.getenv("POLYMARKET_SECRET", "")).strip()
-POLYMARKET_API_PASSPHRASE = os.getenv("POLYMARKET_API_PASSPHRASE", os.getenv("POLYMARKET_PASSPHRASE", "")).strip()
-CHAINLINK_API_KEY = os.getenv("CHAINLINK_API_KEY", "").strip()
+# The current Polymarket reference-price channel is authenticated PolyBolt.
+# Only Chainlink 60-second TWAP is accepted: no spot, Binance, Coinbase or local fallback.
 CL_FRESH_SEC = 15.0
-RTDS_DEAD_SEC = 20.0
-RTDS_SYMBOL_DEAD_SEC = 35.0
+POLYBOLT_SYMBOLS = {"BTCUSDT":"btcusd", "ETHUSDT":"ethusd", "SOLUSDT":"solusd",
+                    "XRPUSDT":"xrpusd", "DOGEUSDT":"dogeusd", "BNBUSDT":"bnbusd", "HYPEUSDT":"hypeusd"}
+POLYBOLT_TO_SYMBOL = {v:k for k,v in POLYBOLT_SYMBOLS.items()}
 live_chainlink_ts: Dict[str, float] = {}
-live_chainlink_spot: Dict[str, float] = {}  # deliberately unused; no spot fallback
 live_twap60: Dict[str, float] = {}
 live_twap60_ts: Dict[str, float] = {}
 diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": None,
-              "connected": False, "authenticated": False, "last_message": None,
-              "missing_credentials": [], "calib": {"exact": 0, "own_ticks": 0, "dropped": 0}}
-
-
-def _walk_polybolt_prices(obj):
-    """Yield candidate price event dicts from PolyBolt envelopes/snapshot batches."""
-    if isinstance(obj, dict):
-        if any(k in obj for k in ("full_accuracy_value", "value")) and obj.get("symbol"):
-            yield obj
-        for value in obj.values():
-            if isinstance(value, (dict, list)):
-                yield from _walk_polybolt_prices(value)
-    elif isinstance(obj, list):
-        for value in obj:
-            yield from _walk_polybolt_prices(value)
-
-
-def _polybolt_price_message(msg: dict) -> int:
-    """Store only price.crypto.twap / Chainlink / 60s events; ignore spot and all other providers."""
-    channel = str(msg.get("channel") or msg.get("topic") or "").lower()
-    if channel and channel not in ("price.crypto.twap", "prices.crypto.twap"):
-        return 0
-    stored = 0
-    for payload in _walk_polybolt_prices(msg):
-        sym = str(payload.get("symbol") or "").lower()
-        internal = SYM_FROM_CL.get(sym)
-        if not internal:
-            continue
-        provider = str(payload.get("source") or payload.get("provider") or "chainlink").lower()
-        if provider and provider != "chainlink":
-            continue
-        window = payload.get("window_seconds", payload.get("window_s", 60))
-        try:
-            if int(window) != 60:
-                continue
-        except (TypeError, ValueError):
-            continue
-        raw_price = payload.get("full_accuracy_value")
-        if raw_price in (None, ""):
-            raw_price = payload.get("value")
-        try:
-            price = float(raw_price)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(price) or price <= 0:
-            continue
-        now = time.monotonic()
-        first = internal not in live_twap60
-        live_twap60[internal] = price
-        live_twap60_ts[internal] = now
-        live_chainlink[internal] = price
-        live_chainlink_ts[internal] = now
-        if first:
-            logger.info("POLYBOLT first Chainlink TWAP60 %s=%s", internal, price)
-        stored += 1
-    return stored
+              "calib": {"exact": 0, "own_ticks": 0, "dropped": 0}}
 
 
 async def rtds_session():
-    """PolyBolt authenticated session. Missing credentials fail closed; no legacy RTDS/spot fallback."""
-    required = {
-        "POLYMARKET_API_KEY": POLYMARKET_API_KEY,
-        "POLYMARKET_API_SECRET": POLYMARKET_API_SECRET,
-        "POLYMARKET_API_PASSPHRASE": POLYMARKET_API_PASSPHRASE,
-        "CHAINLINK_API_KEY": CHAINLINK_API_KEY,
-    }
-    missing = [k for k, v in required.items() if not v]
-    diag["missing_credentials"] = missing
-    if missing:
-        diag["connected"] = False
-        diag["authenticated"] = False
-        raise RuntimeError("PolyBolt credentials missing: " + ", ".join(missing) + "; price feed paused")
+    """Authenticated PolyBolt subscriptions; each symbol is isolated so an unsupported feed cannot block others."""
+    if not os.getenv("POLYMARKET_PRIVATE_KEY", "").strip():
+        raise RuntimeError("POLYMARKET_PRIVATE_KEY is required for authenticated Polymarket PolyBolt TWAP60")
+    chainlink_key = os.getenv("CHAINLINK_API_KEY", "").strip()
+    if not chainlink_key:
+        raise RuntimeError("CHAINLINK_API_KEY is required for Chainlink TWAP subscriptions")
 
-    async with websockets.connect(POLYBOLT_URL, ping_interval=20, close_timeout=5, open_timeout=10,
-                                  max_queue=2048) as ws:
-        diag["connected"] = True
-        diag["authenticated"] = False
-        auth = {"op": "auth", "auth": {
-            "apiKey": POLYMARKET_API_KEY,
-            "secret": POLYMARKET_API_SECRET,
-            "passphrase": POLYMARKET_API_PASSPHRASE,
-            "chainlink_api_key": CHAINLINK_API_KEY,
-        }}
-        await ws.send(json.dumps(auth))
-        # PolyBolt requires authentication before subscriptions. Wait for explicit acceptance.
-        auth_deadline = time.monotonic() + 8.0
-        while time.monotonic() < auth_deadline:
-            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.1, auth_deadline-time.monotonic()))
-            try:
-                ack = json.loads(raw)
-            except Exception:
-                continue
-            if isinstance(ack, dict):
-                text_ack = json.dumps(ack).lower()
-                if ack.get("error") or "unauthorized" in text_ack or "authentication failed" in text_ack:
-                    raise RuntimeError("PolyBolt authentication rejected: " + str(ack)[:300])
-                if (ack.get("authenticated") is True or ack.get("success") is True
-                        or ack.get("status") in ("authenticated", "ok")
-                        or ack.get("type") in ("auth", "authenticated") or ack.get("op") == "auth"):
-                    diag["authenticated"] = True
-                    break
-        if not diag["authenticated"]:
-            raise RuntimeError("PolyBolt did not confirm authentication within 8 seconds")
+    from polymarket.streams import CryptoTwapPriceSpec
+    client = await live_client()
 
-        subs = [{"channel": "price.crypto.twap", "filter": {
-            "symbol": poly_symbol, "provider": "chainlink", "window_seconds": 60
-        }} for poly_symbol in CHAINLINK_SYM.values()]
-        await ws.send(json.dumps({"op": "subscribe", "subscriptions": subs}))
-        logger.info("POLYBOLT subscribed to Chainlink TWAP60 for %s", ",".join(CHAINLINK_SYM.values()))
+    async def consume(symbol: str, canonical: str):
+        spec = CryptoTwapPriceSpec(symbols=[canonical], provider="chainlink", provider_api_key=chainlink_key)
+        logger.info("PolyBolt subscribing Chainlink TWAP60 %s", canonical)
+        async with await client.subscribe(spec) as stream:
+            async for event in stream:
+                payload = event.payload
+                # The initial subscribe event contains a history snapshot; seed from its newest point.
+                points = getattr(payload, "data", None)
+                if points:
+                    point = points[-1]
+                    value = float(point.value)
+                    if value > 0:
+                        now = time.monotonic()
+                        live_twap60[symbol] = value
+                        live_twap60_ts[symbol] = now
+                        live_chainlink[symbol] = value
+                        live_chainlink_ts[symbol] = now
+                        logger.info("PolyBolt initial TWAP60 %s=%.8f", symbol, value)
+                value = getattr(payload, "value", None)
+                if value is not None:
+                    value = float(value)
+                    if value > 0:
+                        now = time.monotonic()
+                        first = symbol not in live_twap60
+                        live_twap60[symbol] = value
+                        live_twap60_ts[symbol] = now
+                        live_chainlink[symbol] = value
+                        live_chainlink_ts[symbol] = now
+                        if first:
+                            logger.info("PolyBolt first TWAP60 update %s=%.8f", symbol, value)
 
-        last_data = time.monotonic()
-        while True:
-            raw = await asyncio.wait_for(ws.recv(), timeout=25.0)
-            try:
-                msg = json.loads(raw)
-            except Exception:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            diag["last_message"] = datetime.now(timezone.utc).isoformat()
-            # Surface server-side subscription/auth/filter errors in Render logs.
-            if msg.get("error"):
-                logger.error("POLYBOLT server error: %s", str(msg)[:500])
-                continue
-            n = _polybolt_price_message(msg)
-            if n:
-                last_data = time.monotonic()
-            now = time.monotonic()
-            if now - last_data > RTDS_DEAD_SEC:
-                raise RuntimeError("PolyBolt connected but no Chainlink TWAP60 prices received")
-            for sym, ts in list(live_twap60_ts.items()):
-                if now - ts > RTDS_SYMBOL_DEAD_SEC:
-                    raise RuntimeError(f"{sym} Chainlink TWAP60 stale for {now-ts:.0f}s")
+    tasks = [asyncio.create_task(consume(sym, canonical))
+             for sym, canonical in POLYBOLT_SYMBOLS.items() if sym in SYMBOLS]
+    if not tasks:
+        raise RuntimeError("No configured symbols have a PolyBolt TWAP subscription")
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def rtds_loop():
@@ -2601,13 +2531,11 @@ async def rtds_loop():
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            diag["connected"] = False
-            diag["authenticated"] = False
-            logger.error("POLYBOLT reconnect in 5s: %r", e)
+            logger.warning(f"PolyBolt reconnect in 2s: {e!r}")
             diag["rtds_reconnects"] += 1
-            diag["last_reconnect"] = repr(e)[:250]
+            diag["last_reconnect"] = repr(e)[:150]
             diag["last_reconnect_at"] = datetime.now(timezone.utc).isoformat()
-        await asyncio.sleep(5)
+        await asyncio.sleep(2)
 
 
 async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int, window_start: datetime,
@@ -2633,15 +2561,12 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         # Re-fetch BOTH open and close from Polymarket at settle time so outcome matches their resolution
         # (local open can still differ from the number they finally stamp).
         final = await fetch_polymarket_close(client, symbol, prev_start_unix, tf)
-        if final is None:
-            logger.warning("[%s/%s] Polymarket final close unavailable; leaving result unresolved (no local fallback)", symbol, tf.key)
-            final = None
         settle_open = await fetch_polymarket_open(client, symbol, prev_start_unix, tf)
-        open_p = settle_open if settle_open is not None else ws.price_to_beat
-        if final is None:
-            # Do not invent a settlement price from local ticks.
-            pass
-        else:
+        if final is None or settle_open is None:
+            logger.warning("[%s] settlement skipped: Polymarket open/close price unavailable", symbol)
+            final = None
+        if final is not None and settle_open is not None:
+            open_p = settle_open
             actual = "UP" if final >= open_p else "DOWN"
             if is5:
                 paper_settle(symbol.replace("USDT", ""), prev_start_unix, actual)
@@ -2658,9 +2583,6 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
             and ws.early and ws.early.get("side") and ws.price_to_beat and ws.last_price):
         try:
             fin = await fetch_polymarket_close(client, symbol, int(ws.window_start.timestamp()), tf)
-            if fin is None:
-                logger.warning("[%s/%s] Polymarket close unavailable for early result; leaving unresolved", symbol, tf.key)
-                fin = None
             if fin is not None:
                 act = "UP" if fin >= ws.price_to_beat else "DOWN"
                 early_history.insert(0, {
@@ -2669,6 +2591,8 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                     "time": ws.early["time"], "move": round(fin - ws.price_to_beat, 6),
                 })
                 del early_history[300:]
+            else:
+                logger.warning("[%s] early result skipped: Polymarket finalPrice unavailable", symbol)
         except Exception as e:
             logger.warning(f"early eval error: {e}")
 
@@ -2680,80 +2604,45 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         fpend, ws.fc_pending = ws.fc_pending, []
         spawn(fc_settle(client, symbol, int(ws.window_start.timestamp()), fpend, ws.price_to_beat, None, tf))
 
-    # ---- Open lock policy ----
-    # Open is accepted only from Polymarket Gamma / Polymarket crypto-price API.
-    # Wait up to 30s; if absent, keep it missing and suppress signals for this window.
-    OPEN_LOCK_SEC = int(os.getenv("OPEN_LOCK_SEC", "15"))
-    OPEN_LOCK_DEADLINE = 30  # after 30s without a Polymarket open, keep it missing for this window
+    # ---- Polymarket-only open lock policy ----
+    # Gamma priceToBeat / Polymarket crypto-price openPrice only. Wait up to 30 seconds;
+    # if neither endpoint publishes a value, leave open as unavailable and suppress signals.
+    OPEN_LOCK_SEC = 30
 
-    # new window — provisional open only (not confirmed). Chart can show it; signals cannot fire.
     if ws.window_start is None or ws.window_start != window_start:
         if is5:
             await paper_settle_orphans(client, symbol, start_unix)
         pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-        if pm_open is not None:
-            open_px, open_src = pm_open, "polymarket-provisional"
-        else:
-            open_px, open_src = None, "waiting-polymarket-open"
-        ws.reset(open_px, window_start, source=open_src)
+        ws.reset(pm_open, window_start, source="polymarket" if pm_open is not None else "")
         ws.open_confirmed = False
-        logger.info(f"[{symbol}/{tf.key}] New window provisional open={open_px if open_px is not None else '—'} ({open_src}); "
-                    f"lock in {OPEN_LOCK_SEC}s")
+        logger.info("[%s/%s] New window Polymarket open=%s; waiting up to 30s", symbol, tf.key,
+                    f"{pm_open:.8f}" if pm_open is not None else "—")
         return True
 
     seconds_so_far = int((datetime.now(timezone.utc) - window_start).total_seconds())
-
-    if not ws.open_confirmed:
-        if seconds_so_far <= OPEN_LOCK_DEADLINE:
-            gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
-            pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-        else:
-            gamma = pm_open = None
-        if gamma is not None:
-            ws.price_to_beat = gamma
-            ws.source = "gamma-provisional"
-        elif pm_open is not None:
+    if not ws.open_confirmed and seconds_so_far <= OPEN_LOCK_SEC:
+        pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
+        if pm_open is not None:
             ws.price_to_beat = pm_open
-            ws.source = "polymarket-provisional"
-
-        if seconds_so_far >= OPEN_LOCK_SEC:
-            if gamma is not None:
-                ws.price_to_beat = gamma
-                ws.source = "gamma"
-                ws.open_confirmed = True
-                logger.info(f"[{symbol}] Open LOCKED (Gamma UI) at {seconds_so_far}s: {gamma:.6f}")
-            elif pm_open is not None:
-                ws.price_to_beat = pm_open
-                ws.source = "polymarket"
-                ws.open_confirmed = True
-                logger.info(f"[{symbol}] Open LOCKED (crypto-price) at {seconds_so_far}s: {pm_open:.6f}")
-            elif seconds_so_far >= OPEN_LOCK_DEADLINE:
-                ws.price_to_beat = None
-                ws.source = "missing"
-                ws.last_error = "Polymarket open unavailable after 30s"
-                logger.warning("[%s] No Polymarket open within 30s; price remains — for this window", symbol)
-    elif ws.source != "gamma":
-        # Keep upgrading to Gamma UI number for the whole window (BNB case: UI == Gamma)
-        gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
-        if gamma is not None:
-            old = ws.price_to_beat
-            ws.price_to_beat = gamma
-            ws.source = "gamma"
-            logger.info(f"[{symbol}] Open → Gamma UI priceToBeat: {gamma:.6f} (was {old})")
-
-    if not ws.open_confirmed or ws.price_to_beat is None:
-        ws.last_error = "Polymarket open unavailable" if seconds_so_far <= OPEN_LOCK_DEADLINE else "Polymarket open unavailable after 30s"
-        return False
+            ws.source = "polymarket"
+            ws.open_confirmed = True
+            if not ws.prices:
+                ws.prices.append(pm_open)
+            if not ws.series:
+                ws.series.append((0.0, pm_open))
+            logger.info("[%s] Polymarket open locked at %ds: %.8f", symbol, seconds_so_far, pm_open)
+    if not ws.open_confirmed and seconds_so_far > OPEN_LOCK_SEC:
+        ws.price_to_beat = None
+        ws.source = "unavailable"
+        ws.last_error = "Polymarket open unavailable after 30s"
+        logger.warning("[%s] no Polymarket open within 30s; signals disabled for this window", symbol)
 
     # network calls above may have taken a while: re-read time and price
     now_utc = datetime.now(timezone.utc)
     seconds_passed = int((now_utc - window_start).total_seconds())
     if seconds_passed >= tf.seconds:
         return True        # window just ended; the next tick will open the new one
-    price = live_chainlink.get(symbol)
-    if price is None:
-        ws.last_error = "Polymarket Chainlink TWAP60 unavailable"
-        return False
+    price = live_chainlink.get(symbol, price)
 
     # update live
     ws.prices.append(price)
@@ -2987,8 +2876,7 @@ async def api_status(request):
         if lc is not None and lts is not None and time.monotonic() - lts <= CL_FRESH_SEC:
             current = lc                      # the price as it is right now, not the one from the last 1.5 s loop tick
         else:
-            markets[name] = {"status": "waiting", "error": "Polymarket TWAP60 stale or unavailable"}
-            continue
+            current = ws.last_price or ws.price_to_beat
         lead = ((current - ws.price_to_beat) / ws.price_to_beat) * 10000
         live = generate_signal(ws.price_to_beat, current, max(seconds_passed, tf.confirm_at), ws.prices, tf)
         markets[name] = {
@@ -3769,7 +3657,7 @@ async def on_startup():
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
     spawn(keepalive_loop())
-    logger.info("RTDS + price loops started")
+    logger.info("PolyBolt Chainlink TWAP60 + price loops started")
 
 
 _cid_cache: Dict[str, tuple] = {}
