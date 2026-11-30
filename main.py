@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Polymarket 5m Signals
-Open + Now = Chainlink via Polymarket RTDS (wss://ws-live-data.polymarket.com)
-Signals are produced ONLY from fresh Chainlink ticks (that is what Polymarket settles on).
-If the Chainlink feed goes stale the coin is paused and the websocket is reconnected automatically.
+Open/close references = Polymarket Gamma; live settlement feed = Polymarket RTDS TWAP60
+Signals require a confirmed Polymarket Gamma open and fresh Polymarket RTDS TWAP60 ticks.
+If the Polymarket RTDS TWAP60 feed goes stale the coin is paused and the websocket is reconnected automatically.
 """
 
 import os
@@ -103,16 +103,17 @@ class WindowState:
         self.val_gate = None                     # (side, best ask) from the last market-price check of the value scan
         self.val_gate_ts: float = 0.0
 
-    def reset(self, price: float, start: datetime, source: str = ""):
+    def reset(self, price: Optional[float], start: datetime, source: str = ""):
         self.price_to_beat = price
         self.window_start = start
         self.prev_tail = list(self.prices)[-25:]
         self.early = None
         self.prices.clear()
-        self.prices.append(price)
         self.series.clear()
-        self.series.append((0.0, price))
-        self.last_price = price
+        if price is not None and price > 0:
+            self.prices.append(price)
+            self.series.append((0.0, price))
+        self.last_price = price if price is not None and price > 0 else None
         self.signal_sent = False
         self.last_signal = None
         self.last_update = datetime.now(timezone.utc)
@@ -364,82 +365,28 @@ async def fetch_gamma_price_to_beat(client: httpx.AsyncClient, symbol: str, star
 
 
 async def fetch_polymarket_open(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
-    """Price to Beat for signals.
-
-    1) Gamma priceToBeat — same number as Polymarket UI «Precio a superar» (may be null early).
-    2) crypto-price openPrice — available sooner, very close to UI; used until Gamma stamps.
-    """
-    secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
-    base = symbol.replace("USDT", "").lower()
-
-    gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
-    if gamma is not None:
-        return gamma
-
-    start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        r = await client.get(
-            "https://polymarket.com/api/crypto/crypto-price",
-            params={
-                "symbol": base.upper() if base != "hype" else "HYPE",
-                "eventStartTime": start_iso,
-                "variant": variant,
-                "endDate": end_iso,
-            },
-            timeout=1.8,
-        )
-        if r.status_code == 200:
-            val = r.json().get("openPrice")
-            if val is not None:
-                return float(val)
-    except Exception as e:
-        logger.debug(f"crypto-price open fallback {symbol}: {e}")
-    return None
+    """Opening reference exclusively from Polymarket Gamma eventMetadata.priceToBeat."""
+    return await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
 
 
 async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
-    """Final price of a finished window. Prefer Gamma finalPrice (same source as UI), else crypto-price closePrice."""
+    """Final reference exclusively from Polymarket Gamma eventMetadata.finalPrice."""
     secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
     base = symbol.replace("USDT", "").lower()
     interval = "5m" if (variant in ("fiveminute", "5m") or secs == 300) else "15m"
     slug = f"{base}-updown-{interval}-{start_unix}"
-
     try:
-        r = await client.get(
-            "https://gamma-api.polymarket.com/events",
-            params={"slug": slug},
-            timeout=2.0,
-        )
+        r = await client.get("https://gamma-api.polymarket.com/events", params={"slug": slug}, timeout=2.0)
         if r.status_code == 200:
             data = r.json()
             if isinstance(data, list) and data:
                 meta = data[0].get("eventMetadata") or {}
                 val = meta.get("finalPrice")
                 if val is not None:
-                    return float(val)
+                    px = float(val)
+                    return px if px > 0 else None
     except Exception as e:
-        logger.debug(f"gamma finalPrice {symbol}: {e}")
-
-    start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        r = await client.get(
-            "https://polymarket.com/api/crypto/crypto-price",
-            params={
-                "symbol": base.upper() if base != "hype" else "HYPE",
-                "eventStartTime": start_iso,
-                "variant": variant,
-                "endDate": end_iso,
-            },
-            timeout=2.5,
-        )
-        if r.status_code == 200:
-            val = r.json().get("closePrice")
-            if val is not None:
-                return float(val)
-    except Exception as e:
-        logger.debug(f"polymarket close fetch {symbol}: {e}")
+        logger.debug(f"Gamma finalPrice {symbol}: {e}")
     return None
 
 
@@ -1543,15 +1490,13 @@ async def calib_settle(client: httpx.AsyncClient, symbol: str, start_unix: int, 
     tf = tf or TF5
     try:
         final, src_name = None, ""
-        for i in range(14):
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             final = await fetch_polymarket_close(client, symbol, start_unix, tf)
             if final is not None:
-                src_name = "exact"
+                src_name = "polymarket_gamma"
                 break
-            await asyncio.sleep(4 if i < 2 else 15)
-        if final is None:
-            final = _own_final_price(symbol, start_unix, tf.seconds)
-            src_name = "own_ticks"
+            await asyncio.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
         if final is None or not open_px:
             diag["calib"]["dropped"] += len(pending)
             logger.info(f"calib {tf.key} {symbol}: no result for window {start_unix}, {len(pending)} samples dropped")
@@ -2454,7 +2399,7 @@ def _vol_payload() -> dict:
 
 # ====================== RTDS Chainlink ======================
 # Polymarket 5m Up/Down settles on Chainlink **60s TWAP**, not raw spot.
-# Subscribe to both: TWAP60 is primary for chart/signals; spot is fallback only.
+# TWAP60 is the only accepted live price for chart/signals; spot is diagnostics only.
 RTDS_URL = "wss://ws-live-data.polymarket.com"
 CL_FRESH_SEC = 15.0
 RTDS_DEAD_SEC = 15.0
@@ -2464,7 +2409,7 @@ live_chainlink_spot: Dict[str, float] = {}   # raw spot (debug / fallback)
 live_twap60: Dict[str, float] = {}           # settlement feed
 live_twap60_ts: Dict[str, float] = {}
 diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": None,
-              "calib": {"exact": 0, "own_ticks": 0, "dropped": 0}}
+              "calib": {"polymarket_gamma": 0, "dropped": 0}}
 
 
 async def rtds_session():
@@ -2538,21 +2483,10 @@ async def rtds_session():
                 live_chainlink_ts[usdt] = now
                 last_data = now
             elif is_spot:
+                # Keep spot for diagnostics only. Never use it as a fallback price.
                 live_chainlink_spot[usdt] = price
-                # Only use spot if we have no TWAP yet
-                if usdt not in live_twap60:
-                    if usdt not in live_chainlink:
-                        logger.info(f"RTDS first spot (no TWAP yet) {usdt}={price}")
-                    live_chainlink[usdt] = price
-                    live_chainlink_ts[usdt] = now
-                    last_data = now
             elif is_twap30:
-                last_data = now  # keep connection alive; not primary
-            else:
-                # unknown chainlink-ish topic — treat as price update
-                live_chainlink[usdt] = price
-                live_chainlink_ts[usdt] = now
-                last_data = now
+                last_data = now  # keep connection alive; not a settlement price
 
 
 async def rtds_loop():
@@ -2591,34 +2525,49 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         prev_start_unix = int(ws.window_start.timestamp())
         # Re-fetch BOTH open and close from Polymarket at settle time so outcome matches their resolution
         # (local open can still differ from the number they finally stamp).
-        final = await fetch_polymarket_close(client, symbol, prev_start_unix, tf)
-        if final is None:
-            final = twap_final_minute(ws.series, tf.seconds) or ws.last_price
+        deadline = time.monotonic() + 30.0
+        final = None
+        while time.monotonic() < deadline:
+            final = await fetch_polymarket_close(client, symbol, prev_start_unix, tf)
+            if final is not None:
+                break
+            await asyncio.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
         settle_open = await fetch_polymarket_open(client, symbol, prev_start_unix, tf)
-        open_p = settle_open if settle_open is not None else ws.price_to_beat
-        actual = "UP" if final >= open_p else "DOWN"
-        if is5:
+        open_p = settle_open
+        actual = ("UP" if final >= open_p else "DOWN") if final is not None and open_p is not None else None
+        if is5 and actual is not None:
             paper_settle(symbol.replace("USDT", ""), prev_start_unix, actual)
         for h in signal_history:
             if h.get("window_start") == ws.window_start.isoformat() and h.get("symbol") == symbol.replace("USDT", "") \
                     and h.get("result") is None:
-                h["result"] = "win" if h.get("side") == actual else "loss"
-                h["final"] = final
-                h["actual"] = actual
-                h["move"] = round(final - open_p, 6)
-                h["settle_open"] = open_p
+                if actual is None:
+                    h["result"] = "-"
+                    h["final"] = "-"
+                    h["actual"] = "-"
+                    h["move"] = "-"
+                    h["settle_open"] = open_p if open_p is not None else "-"
+                else:
+                    h["result"] = "win" if h.get("side") == actual else "loss"
+                    h["final"] = final
+                    h["actual"] = actual
+                    h["move"] = round(final - open_p, 6)
+                    h["settle_open"] = open_p
 
     if (ws.window_start is not None and ws.window_start != window_start
             and ws.early and ws.early.get("side") and ws.price_to_beat and ws.last_price):
         try:
-            fin = await fetch_polymarket_close(client, symbol, int(ws.window_start.timestamp()), tf)
-            if fin is None:
-                fin = twap_final_minute(ws.series, tf.seconds) or ws.last_price
-            act = "UP" if fin >= ws.price_to_beat else "DOWN"
+            deadline = time.monotonic() + 30.0
+            fin = None
+            while time.monotonic() < deadline:
+                fin = await fetch_polymarket_close(client, symbol, int(ws.window_start.timestamp()), tf)
+                if fin is not None:
+                    break
+                await asyncio.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+            act = ("UP" if fin >= ws.price_to_beat else "DOWN") if fin is not None else "-"
             early_history.insert(0, {
                 "symbol": symbol.replace("USDT", ""), "side": ws.early["side"], "actual": act,
-                "result": "win" if ws.early["side"] == act else "loss",
-                "time": ws.early["time"], "move": round(fin - ws.price_to_beat, 6),
+                "result": ("win" if ws.early["side"] == act else "loss") if act != "-" else "-",
+                "time": ws.early["time"], "move": round(fin - ws.price_to_beat, 6) if fin is not None else "-",
             })
             del early_history[300:]
         except Exception as e:
@@ -2633,74 +2582,37 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         spawn(fc_settle(client, symbol, int(ws.window_start.timestamp()), fpend, ws.price_to_beat,
                         twap_final_minute(ws.series, tf.seconds) or ws.last_price, tf))
 
-    # ---- Open lock policy ----
-    # Do NOT lock price-to-beat at second 0. Wait OPEN_LOCK_SEC (~15s) so Gamma / crypto-price
-    # have time to publish the exact same number the Polymarket UI shows. Signals stay blocked
-    # until open_confirmed. Zero tolerance: once locked from Gamma/crypto-price, that value is final
-    # (except a later Gamma upgrade to the true UI stamp).
-    # Prefer Gamma (exact UI) forever; crypto-price next. Almost never Chainlink.
-    # You trade at end of window — waiting for Gamma/crypto is fine.
-    OPEN_LOCK_SEC = int(os.getenv("OPEN_LOCK_SEC", "15"))
-    OPEN_LOCK_DEADLINE = int(os.getenv("OPEN_LOCK_DEADLINE", "240"))  # only then allow chainlink
+    # ---- Open lock policy: Polymarket Gamma only, 30-second deadline ----
+    OPEN_LOCK_SEC = int(os.getenv("OPEN_LOCK_SEC", "0"))
+    OPEN_LOCK_DEADLINE = 30
 
-    # new window — provisional open only (not confirmed). Chart can show it; signals cannot fire.
     if ws.window_start is None or ws.window_start != window_start:
         if is5:
             await paper_settle_orphans(client, symbol, start_unix)
-        pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-        if pm_open is not None:
-            open_px, open_src = pm_open, "polymarket-provisional"
-        else:
-            # previous window close often becomes this open — try that before chainlink
-            prev_close = await fetch_polymarket_close(client, symbol, start_unix - (tf.seconds if tf else WINDOW_SECONDS), tf)
-            if prev_close is not None:
-                open_px, open_src = prev_close, "prev-close-provisional"
-            else:
-                open_px, open_src = live_chainlink.get(symbol, price), "chainlink-provisional"
-        ws.reset(open_px, window_start, source=open_src)
+        ws.reset(None, window_start, source="waiting_polymarket_gamma")
         ws.open_confirmed = False
-        logger.info(f"[{symbol}/{tf.key}] New window provisional open={open_px:.6f} ({open_src}); "
-                    f"lock in {OPEN_LOCK_SEC}s")
+        logger.info(f"[{symbol}/{tf.key}] New window: waiting up to 30s for Gamma priceToBeat")
         return True
 
     seconds_so_far = int((datetime.now(timezone.utc) - window_start).total_seconds())
-
-    if not ws.open_confirmed:
+    if not ws.open_confirmed and seconds_so_far <= OPEN_LOCK_DEADLINE:
         gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
-        pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-        if gamma is not None:
-            ws.price_to_beat = gamma
-            ws.source = "gamma-provisional"
-        elif pm_open is not None:
-            ws.price_to_beat = pm_open
-            ws.source = "polymarket-provisional"
-
-        if seconds_so_far >= OPEN_LOCK_SEC:
-            if gamma is not None:
-                ws.price_to_beat = gamma
-                ws.source = "gamma"
-                ws.open_confirmed = True
-                logger.info(f"[{symbol}] Open LOCKED (Gamma UI) at {seconds_so_far}s: {gamma:.6f}")
-            elif pm_open is not None:
-                ws.price_to_beat = pm_open
-                ws.source = "polymarket"
-                ws.open_confirmed = True
-                logger.info(f"[{symbol}] Open LOCKED (crypto-price) at {seconds_so_far}s: {pm_open:.6f}")
-            elif seconds_so_far >= OPEN_LOCK_DEADLINE:
-                fallback = ws.price_to_beat or live_chainlink.get(symbol, price)
-                ws.price_to_beat = fallback
-                ws.source = "chainlink-forced"
-                ws.open_confirmed = True
-                logger.warning(f"[{symbol}] Open LOCKED (forced chainlink) at {seconds_so_far}s: {fallback}")
-    elif ws.source != "gamma":
-        # Keep upgrading to Gamma UI number for the whole window (BNB case: UI == Gamma)
-        gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
-        if gamma is not None:
-            old = ws.price_to_beat
+        if gamma is not None and gamma > 0:
             ws.price_to_beat = gamma
             ws.source = "gamma"
-            logger.info(f"[{symbol}] Open → Gamma UI priceToBeat: {gamma:.6f} (was {old})")
+            ws.open_confirmed = True
+            ws.prices.clear()
+            ws.prices.append(gamma)
+            ws.series.clear()
+            ws.series.append((float(seconds_so_far), gamma))
+            ws.last_price = gamma
+            logger.info(f"[{symbol}] Open confirmed from Polymarket Gamma at {seconds_so_far}s: {gamma:.6f}")
+    elif not ws.open_confirmed and seconds_so_far > OPEN_LOCK_DEADLINE:
+        ws.price_to_beat = None
+        ws.source = "missing"
+        ws.last_error = "Polymarket open price unavailable after 30s"
 
+    # Do not accept a later open price after the 30-second deadline.
     # network calls above may have taken a while: re-read time and price
     now_utc = datetime.now(timezone.utc)
     seconds_passed = int((now_utc - window_start).total_seconds())
