@@ -336,47 +336,98 @@ def twap_final_minute(series, secs: int = WINDOW_SECONDS) -> Optional[float]:
 
 
 async def fetch_polymarket_open(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
-    """Price to Beat straight from Polymarket (same endpoint the website uses).
-    Short timeout + one quick retry to reduce lag on cold starts / Render."""
+    """Price to Beat = the same number Polymarket UI shows as «Precio a superar».
+
+    Primary source: Gamma API eventMetadata.priceToBeat
+      GET https://gamma-api.polymarket.com/events?slug={btc|eth|...}-updown-{5m|15m}-{start_unix}
+    This is what the website/app displays.
+
+    Fallback: polymarket.com/api/crypto/crypto-price openPrice (can differ by a few dollars on BTC).
+    """
     secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
-    base = symbol.replace("USDT", "")
-    start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    params = {
-        "symbol": base,
-        "eventStartTime": start_iso,
-        "variant": variant,
-        "endDate": end_iso,
-    }
-    for attempt in range(2):  # 1 try + 1 quick retry
+    base = symbol.replace("USDT", "").lower()
+    # map internal variant -> slug interval
+    interval = "5m" if (variant in ("fiveminute", "5m") or secs == 300) else "15m"
+    slug = f"{base}-updown-{interval}-{start_unix}"
+
+    # 1) Gamma — exact UI priceToBeat
+    for attempt in range(2):
         try:
             r = await client.get(
-                "https://polymarket.com/api/crypto/crypto-price",
-                params=params,
-                timeout=1.8,  # tighter than 3.0 — fail fast, then retry
+                "https://gamma-api.polymarket.com/events",
+                params={"slug": slug},
+                timeout=1.8,
             )
             if r.status_code == 200:
-                val = r.json().get("openPrice")
-                if val is not None:
-                    return float(val)
+                data = r.json()
+                if isinstance(data, list) and data:
+                    meta = data[0].get("eventMetadata") or {}
+                    val = meta.get("priceToBeat")
+                    if val is not None:
+                        return float(val)
         except Exception as e:
             if attempt == 0:
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.12)
             else:
-                logger.debug(f"polymarket open fetch {symbol}: {e}")
-    return None
+                logger.debug(f"gamma priceToBeat {symbol}: {e}")
 
-
-async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
-    """Final price of a finished window straight from Polymarket."""
-    secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
-    base = symbol.replace("USDT", "")
+    # 2) Fallback — old crypto-price endpoint
     start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         r = await client.get(
             "https://polymarket.com/api/crypto/crypto-price",
-            params={"symbol": base, "eventStartTime": start_iso, "variant": variant, "endDate": end_iso},
+            params={
+                "symbol": base.upper() if base != "hype" else "HYPE",
+                "eventStartTime": start_iso,
+                "variant": variant,
+                "endDate": end_iso,
+            },
+            timeout=1.8,
+        )
+        if r.status_code == 200:
+            val = r.json().get("openPrice")
+            if val is not None:
+                return float(val)
+    except Exception as e:
+        logger.debug(f"crypto-price open fallback {symbol}: {e}")
+    return None
+
+
+async def fetch_polymarket_close(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
+    """Final price of a finished window. Prefer Gamma finalPrice (same source as UI), else crypto-price closePrice."""
+    secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
+    base = symbol.replace("USDT", "").lower()
+    interval = "5m" if (variant in ("fiveminute", "5m") or secs == 300) else "15m"
+    slug = f"{base}-updown-{interval}-{start_unix}"
+
+    try:
+        r = await client.get(
+            "https://gamma-api.polymarket.com/events",
+            params={"slug": slug},
+            timeout=2.0,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                meta = data[0].get("eventMetadata") or {}
+                val = meta.get("finalPrice")
+                if val is not None:
+                    return float(val)
+    except Exception as e:
+        logger.debug(f"gamma finalPrice {symbol}: {e}")
+
+    start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        r = await client.get(
+            "https://polymarket.com/api/crypto/crypto-price",
+            params={
+                "symbol": base.upper() if base != "hype" else "HYPE",
+                "eventStartTime": start_iso,
+                "variant": variant,
+                "endDate": end_iso,
+            },
             timeout=2.5,
         )
         if r.status_code == 200:
