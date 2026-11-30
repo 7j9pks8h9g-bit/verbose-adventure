@@ -2608,21 +2608,27 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     # have time to publish the exact same number the Polymarket UI shows. Signals stay blocked
     # until open_confirmed. Zero tolerance: once locked from Gamma/crypto-price, that value is final
     # (except a later Gamma upgrade to the true UI stamp).
+    # Prefer Gamma (exact UI) forever; crypto-price next. Almost never Chainlink.
+    # You trade at end of window — waiting for Gamma/crypto is fine.
     OPEN_LOCK_SEC = int(os.getenv("OPEN_LOCK_SEC", "15"))
-    OPEN_LOCK_DEADLINE = int(os.getenv("OPEN_LOCK_DEADLINE", "35"))  # hard stop: lock whatever we have
+    OPEN_LOCK_DEADLINE = int(os.getenv("OPEN_LOCK_DEADLINE", "240"))  # only then allow chainlink
 
     # new window — provisional open only (not confirmed). Chart can show it; signals cannot fire.
     if ws.window_start is None or ws.window_start != window_start:
         if is5:
             await paper_settle_orphans(client, symbol, start_unix)
-        # try official sources once, but do NOT confirm yet
         pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
         if pm_open is not None:
             open_px, open_src = pm_open, "polymarket-provisional"
         else:
-            open_px, open_src = live_chainlink.get(symbol, price), "chainlink-provisional"
+            # previous window close often becomes this open — try that before chainlink
+            prev_close = await fetch_polymarket_close(client, symbol, start_unix - (tf.seconds if tf else WINDOW_SECONDS), tf)
+            if prev_close is not None:
+                open_px, open_src = prev_close, "prev-close-provisional"
+            else:
+                open_px, open_src = live_chainlink.get(symbol, price), "chainlink-provisional"
         ws.reset(open_px, window_start, source=open_src)
-        ws.open_confirmed = False  # always wait OPEN_LOCK_SEC
+        ws.open_confirmed = False
         logger.info(f"[{symbol}/{tf.key}] New window provisional open={open_px:.6f} ({open_src}); "
                     f"lock in {OPEN_LOCK_SEC}s")
         return True
@@ -2630,15 +2636,16 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
     seconds_so_far = int((datetime.now(timezone.utc) - window_start).total_seconds())
 
     if not ws.open_confirmed:
-        # keep refreshing provisional open from Gamma / crypto-price every tick
+        gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
         pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-        if pm_open is not None:
+        if gamma is not None:
+            ws.price_to_beat = gamma
+            ws.source = "gamma-provisional"
+        elif pm_open is not None:
             ws.price_to_beat = pm_open
             ws.source = "polymarket-provisional"
 
-        # Lock only after OPEN_LOCK_SEC (or at deadline with best available official price)
         if seconds_so_far >= OPEN_LOCK_SEC:
-            gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
             if gamma is not None:
                 ws.price_to_beat = gamma
                 ws.source = "gamma"
@@ -2650,14 +2657,13 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
                 ws.open_confirmed = True
                 logger.info(f"[{symbol}] Open LOCKED (crypto-price) at {seconds_so_far}s: {pm_open:.6f}")
             elif seconds_so_far >= OPEN_LOCK_DEADLINE:
-                # last resort — never leave the window without an open
                 fallback = ws.price_to_beat or live_chainlink.get(symbol, price)
                 ws.price_to_beat = fallback
                 ws.source = "chainlink-forced"
                 ws.open_confirmed = True
                 logger.warning(f"[{symbol}] Open LOCKED (forced chainlink) at {seconds_so_far}s: {fallback}")
     elif ws.source != "gamma":
-        # Whole window: if Gamma finally publishes UI priceToBeat, switch to it (critical for end-of-window entries)
+        # Keep upgrading to Gamma UI number for the whole window (BNB case: UI == Gamma)
         gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
         if gamma is not None:
             old = ws.price_to_beat
