@@ -335,43 +335,43 @@ def twap_final_minute(series, secs: int = WINDOW_SECONDS) -> Optional[float]:
     return sum(pts) / len(pts) if len(pts) >= 5 else None
 
 
+async def fetch_gamma_price_to_beat(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
+    """Exact UI «Precio a superar» from Gamma eventMetadata.priceToBeat (often null in first seconds)."""
+    secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
+    base = symbol.replace("USDT", "").lower()
+    interval = "5m" if (variant in ("fiveminute", "5m") or secs == 300) else "15m"
+    slug = f"{base}-updown-{interval}-{start_unix}"
+    try:
+        r = await client.get(
+            "https://gamma-api.polymarket.com/events",
+            params={"slug": slug},
+            timeout=1.8,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                meta = data[0].get("eventMetadata") or {}
+                val = meta.get("priceToBeat")
+                if val is not None:
+                    return float(val)
+    except Exception as e:
+        logger.debug(f"gamma priceToBeat {symbol}: {e}")
+    return None
+
+
 async def fetch_polymarket_open(client: httpx.AsyncClient, symbol: str, start_unix: int, tf: Optional[TF] = None) -> Optional[float]:
-    """Price to Beat = the same number Polymarket UI shows as «Precio a superar».
+    """Price to Beat for signals.
 
-    Primary source: Gamma API eventMetadata.priceToBeat
-      GET https://gamma-api.polymarket.com/events?slug={btc|eth|...}-updown-{5m|15m}-{start_unix}
-    This is what the website/app displays.
-
-    Fallback: polymarket.com/api/crypto/crypto-price openPrice (can differ by a few dollars on BTC).
+    1) Gamma priceToBeat — same number as Polymarket UI «Precio a superar» (may be null early).
+    2) crypto-price openPrice — available sooner, very close to UI; used until Gamma stamps.
     """
     secs, variant = (tf.seconds, tf.variant) if tf else (WINDOW_SECONDS, "fiveminute")
     base = symbol.replace("USDT", "").lower()
-    # map internal variant -> slug interval
-    interval = "5m" if (variant in ("fiveminute", "5m") or secs == 300) else "15m"
-    slug = f"{base}-updown-{interval}-{start_unix}"
 
-    # 1) Gamma — exact UI priceToBeat
-    for attempt in range(2):
-        try:
-            r = await client.get(
-                "https://gamma-api.polymarket.com/events",
-                params={"slug": slug},
-                timeout=1.8,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, list) and data:
-                    meta = data[0].get("eventMetadata") or {}
-                    val = meta.get("priceToBeat")
-                    if val is not None:
-                        return float(val)
-        except Exception as e:
-            if attempt == 0:
-                await asyncio.sleep(0.12)
-            else:
-                logger.debug(f"gamma priceToBeat {symbol}: {e}")
+    gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
+    if gamma is not None:
+        return gamma
 
-    # 2) Fallback — old crypto-price endpoint
     start_iso = datetime.fromtimestamp(start_unix, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     end_iso = datetime.fromtimestamp(start_unix + secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
@@ -2595,39 +2595,67 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         spawn(fc_settle(client, symbol, int(ws.window_start.timestamp()), fpend, ws.price_to_beat,
                         twap_final_minute(ws.series, tf.seconds) or ws.last_price, tf))
 
-    # new window — aggressively try to get the official Polymarket open right away
+    # ---- Open lock policy ----
+    # Do NOT lock price-to-beat at second 0. Wait OPEN_LOCK_SEC (~15s) so Gamma / crypto-price
+    # have time to publish the exact same number the Polymarket UI shows. Signals stay blocked
+    # until open_confirmed. Zero tolerance: once locked from Gamma/crypto-price, that value is final
+    # (except a later Gamma upgrade to the true UI stamp).
+    OPEN_LOCK_SEC = int(os.getenv("OPEN_LOCK_SEC", "15"))
+    OPEN_LOCK_DEADLINE = int(os.getenv("OPEN_LOCK_DEADLINE", "35"))  # hard stop: lock whatever we have
+
+    # new window — provisional open only (not confirmed). Chart can show it; signals cannot fire.
     if ws.window_start is None or ws.window_start != window_start:
         if is5:
             await paper_settle_orphans(client, symbol, start_unix)
-        pm_open = None
-        # short burst of retries (Polymarket often publishes openPrice 1–8 s after the window starts)
-        for attempt in range(5):
-            pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-            if pm_open is not None:
-                break
-            if attempt < 4:
-                await asyncio.sleep(0.35)
+        # try official sources once, but do NOT confirm yet
+        pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
         if pm_open is not None:
-            open_px, open_src = pm_open, "polymarket"
+            open_px, open_src = pm_open, "polymarket-provisional"
         else:
-            open_px, open_src = live_chainlink.get(symbol, price), "chainlink"
+            open_px, open_src = live_chainlink.get(symbol, price), "chainlink-provisional"
         ws.reset(open_px, window_start, source=open_src)
-        ws.open_confirmed = pm_open is not None
-        logger.info(f"[{symbol}/{tf.key}] New window open={open_px:.6f} ({open_src})")
+        ws.open_confirmed = False  # always wait OPEN_LOCK_SEC
+        logger.info(f"[{symbol}/{tf.key}] New window provisional open={open_px:.6f} ({open_src}); "
+                    f"lock in {OPEN_LOCK_SEC}s")
         return True
 
-    # Polymarket open not available at window start yet -> keep retrying (cheap, non-blocking style)
+    seconds_so_far = int((datetime.now(timezone.utc) - window_start).total_seconds())
+
     if not ws.open_confirmed:
-        # only keep trying hard in the first ~25 seconds of the window
-        seconds_so_far = int((datetime.now(timezone.utc) - window_start).total_seconds())
-        if seconds_so_far <= 25:
-            pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
-            if pm_open is not None:
-                old = ws.price_to_beat
-                ws.price_to_beat = pm_open
+        # keep refreshing provisional open from Gamma / crypto-price every tick
+        pm_open = await fetch_polymarket_open(client, symbol, start_unix, tf)
+        if pm_open is not None:
+            ws.price_to_beat = pm_open
+            ws.source = "polymarket-provisional"
+
+        # Lock only after OPEN_LOCK_SEC (or at deadline with best available official price)
+        if seconds_so_far >= OPEN_LOCK_SEC:
+            gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
+            if gamma is not None:
+                ws.price_to_beat = gamma
+                ws.source = "gamma"
                 ws.open_confirmed = True
+                logger.info(f"[{symbol}] Open LOCKED (Gamma UI) at {seconds_so_far}s: {gamma:.6f}")
+            elif pm_open is not None:
+                ws.price_to_beat = pm_open
                 ws.source = "polymarket"
-                logger.info(f"[{symbol}] Open set from Polymarket: {pm_open:.6f} (was {old:.6f})")
+                ws.open_confirmed = True
+                logger.info(f"[{symbol}] Open LOCKED (crypto-price) at {seconds_so_far}s: {pm_open:.6f}")
+            elif seconds_so_far >= OPEN_LOCK_DEADLINE:
+                # last resort — never leave the window without an open
+                fallback = ws.price_to_beat or live_chainlink.get(symbol, price)
+                ws.price_to_beat = fallback
+                ws.source = "chainlink-forced"
+                ws.open_confirmed = True
+                logger.warning(f"[{symbol}] Open LOCKED (forced chainlink) at {seconds_so_far}s: {fallback}")
+    elif ws.source != "gamma" and seconds_so_far <= 90:
+        # locked on crypto-price; if Gamma stamps later, switch to exact UI number once
+        gamma = await fetch_gamma_price_to_beat(client, symbol, start_unix, tf)
+        if gamma is not None:
+            old = ws.price_to_beat
+            ws.price_to_beat = gamma
+            ws.source = "gamma"
+            logger.info(f"[{symbol}] Open upgraded to Gamma UI priceToBeat: {gamma:.6f} (was {old})")
 
     # network calls above may have taken a while: re-read time and price
     now_utc = datetime.now(timezone.utc)
