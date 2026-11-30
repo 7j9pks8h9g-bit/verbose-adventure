@@ -2490,12 +2490,23 @@ async def polybolt_session():
         await ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": subs[:64]}))
         logger.info(f"PolyBolt authenticated, {len(subs)} subscriptions")
         last = time.monotonic()
+        subscribed_at = time.monotonic()
         while True:
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
             except asyncio.TimeoutError:
-                if time.monotonic() - last > 45:
-                    raise RuntimeError("PolyBolt silent for 45s")
+                now_mono = time.monotonic()
+                if now_mono - last > 45:
+                    raise RuntimeError("PolyBolt websocket silent for 45s")
+                # A socket may still send control frames while its price feed is dead.
+                # Give subscriptions 30s to produce the first usable spot price.
+                if now_mono - subscribed_at > 30:
+                    fresh_prices = [
+                        ts for sym, ts in live_chainlink_ts.items()
+                        if sym in SYMBOLS and now_mono - ts <= 30
+                    ]
+                    if not fresh_prices:
+                        raise RuntimeError("PolyBolt connected but no fresh Chainlink spot prices for 30s")
                 continue
             last = time.monotonic()
             pb_diag["msgs"] += 1
@@ -3843,11 +3854,21 @@ async def dashboard(request):
 
 
 async def on_startup():
-    spawn(supervise("rtds", rtds_loop))
+    # Prefer the authenticated PolyBolt feed when credentials are configured.
+    # Do not run the legacy public RTDS feed alongside it: the two feeds can
+    # overwrite the same live price state and RTDS topics may be unavailable.
+    if POLYBOLT_ON:
+        logger.info("Primary Chainlink feed: PolyBolt (authenticated)")
+        spawn(supervise("polybolt", polybolt_loop))
+    else:
+        logger.warning(
+            "PolyBolt credentials are not configured; falling back to legacy RTDS. "
+            "If Chainlink prices remain stale, configure POLYMARKET_API_KEY, "
+            "POLYMARKET_API_SECRET and POLYMARKET_API_PASSPHRASE in the host environment."
+        )
+        spawn(supervise("rtds", rtds_loop))
     if QUOTES_ON:
         spawn(supervise("quotes", quotes_loop))
-    if POLYBOLT_ON:
-        spawn(supervise("polybolt", polybolt_loop))
     if REF_ON:
         spawn(supervise("ref", ref_loop))
     if FC_ON:
@@ -3856,7 +3877,7 @@ async def on_startup():
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
     spawn(keepalive_loop())
-    logger.info("RTDS + price loops started")
+    logger.info("Price feed + price loops started")
 
 
 _cid_cache: Dict[str, tuple] = {}
