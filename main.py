@@ -2439,7 +2439,7 @@ OPEN_STABLE_SEC = float(os.getenv("OPEN_STABLE_SEC", "6"))         # ... and onl
 OPEN_FALLBACK_SEC = float(os.getenv("OPEN_FALLBACK_SEC", "40"))    # Polymarket silent for this long -> use our own 60 s TWAP (marked ≈)
 OPEN_REFRESH_UNTIL = float(os.getenv("OPEN_REFRESH_UNTIL", "120")) # keep asking Polymarket (slowly) until this second, to catch corrections
 open_debug: deque = deque(maxlen=300)
-CL_FRESH_SEC = 15.0           # Chainlink tick older than this = stale -> coin is paused (no signals)
+CL_FRESH_SEC = float(os.getenv("CL_FRESH_SEC", "15"))   # Chainlink tick older than this = stale -> coin is paused (no signals)
 RTDS_DEAD_SEC = 15.0          # no Chainlink price at all for this long -> reconnect
 RTDS_SYMBOL_DEAD_SEC = 30.0   # a coin that was updating and then went silent this long -> reconnect
 live_chainlink_ts: Dict[str, float] = {}   # symbol -> time.monotonic() of the last tick
@@ -2451,13 +2451,38 @@ diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": N
 # The old public RTDS price topics are being retired. PolyBolt carries the same Chainlink prices and the official 60 s TWAP
 # for all seven coins, but needs the CLOB API credentials (set them as environment variables in Render, never in the code):
 #   POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE
-PB_KEY = os.getenv("POLYMARKET_API_KEY", "").strip()
-PB_SECRET = os.getenv("POLYMARKET_API_SECRET", "").strip()
-PB_PASS = os.getenv("POLYMARKET_API_PASSPHRASE", "").strip()
-POLYBOLT_ON = bool(PB_KEY and PB_SECRET and PB_PASS)
+PB_KEY = (os.getenv("POLYMARKET_API_KEY") or os.getenv("CLOB_API_KEY") or "").strip()
+PB_SECRET = (os.getenv("POLYMARKET_API_SECRET") or os.getenv("CLOB_API_SECRET") or "").strip()
+PB_PASS = (os.getenv("POLYMARKET_API_PASSPHRASE") or os.getenv("POLYMARKET_PASSPHRASE") or os.getenv("CLOB_API_PASSPHRASE") or "").strip()
+CHAINLINK_API_KEY = (os.getenv("CHAINLINK_API_KEY") or "").strip()  # not used by PolyBolt auth; kept only for display in /health
+PB_MISSING_ENV = [name for name, value in (
+    ("POLYMARKET_API_KEY", PB_KEY),
+    ("POLYMARKET_API_SECRET", PB_SECRET),
+    ("POLYMARKET_API_PASSPHRASE", PB_PASS),
+) if not value]
+POLYBOLT_ON = not PB_MISSING_ENV
 PB_URL = os.getenv("POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
-pb_diag = {"on": POLYBOLT_ON, "connected": False, "authed": False, "msgs": 0, "twap_msgs": 0, "spot_msgs": 0, "last": 0.0, "error": None, "reconnects": 0}
-PB_SPOT_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB"}      # price.crypto has no HYPE; its TWAP channel has all seven
+pb_diag = {"on": POLYBOLT_ON, "connected": False, "authed": False, "msgs": 0, "twap_msgs": 0, "spot_msgs": 0, "last": 0.0, "error": None, "reconnects": 0,
+           "spot_last": 0.0, "acks": {}}
+
+
+def polybolt_healthy(max_age: float = 20.0) -> bool:
+    """True while PolyBolt is delivering live Chainlink spot prices (then the legacy RTDS fallback stays idle)."""
+    return bool(pb_diag.get("authed")) and (time.time() - float(pb_diag.get("spot_last") or 0.0)) < max_age
+
+
+def feed_problem() -> str:
+    """Human-readable reason why there are no fresh prices (shown on the dashboard instead of a bare 'no fresh prices')."""
+    if PB_MISSING_ENV:
+        return "PolyBolt вимкнено: не задано " + ", ".join(PB_MISSING_ENV)
+    if not pb_diag.get("connected"):
+        return "PolyBolt: немає з'єднання" + (f" ({pb_diag.get('error')})" if pb_diag.get("error") else "")
+    if not pb_diag.get("authed"):
+        return "PolyBolt: ключі не прийняті" + (f" ({pb_diag.get('error')})" if pb_diag.get("error") else "")
+    if not pb_diag.get("spot_last"):
+        return "PolyBolt підключено, але ціни ще не надійшли"
+    return "PolyBolt: ціни не оновлюються " + str(int(time.time() - pb_diag["spot_last"])) + " с"
+PB_SPOT_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"}  # all seven supported symbols
 
 
 def _pb_scrub(text: str) -> str:
@@ -2470,7 +2495,17 @@ def _pb_scrub(text: str) -> str:
 async def polybolt_session():
     async with websockets.connect(PB_URL, open_timeout=10, close_timeout=5) as ws:
         pb_diag["connected"] = True
-        await ws.send(json.dumps({"op": "auth", "rid": "a1", "auth": {"apiKey": PB_KEY, "secret": PB_SECRET, "passphrase": PB_PASS}}))
+        pb_diag["authed"] = False
+        pb_diag["error"] = None
+        # Official PolyBolt auth message: only the CLOB API credentials, nested
+        # under "auth". No separate chainlink_api_key field exists in the real
+        # protocol (docs.polymarket.com/api-reference/live-data/overview) - an
+        # earlier version of this code was sending one, which the server
+        # rejected as an invalid auth payload.
+        await ws.send(json.dumps({
+            "op": "auth", "rid": "a1",
+            "auth": {"apiKey": PB_KEY, "secret": PB_SECRET, "passphrase": PB_PASS},
+        }))
         authed = False
         deadline = time.monotonic() + 15
         while not authed:
@@ -2486,27 +2521,16 @@ async def polybolt_session():
             coin = usdt_.replace("USDT", "").lower()
             subs.append({"channel": "price.crypto.twap", "filter": {"symbol": coin + "usd", "window_seconds": 60}})
             if coin.upper() in PB_SPOT_COINS:
-                subs.append({"channel": "price.crypto", "filter": {"symbol": coin + "usd"}})
+                subs.append({"channel": "price.crypto", "filter": {"symbol": coin + "usd", "provider": "chainlink"}})
         await ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": subs[:64]}))
-        logger.info(f"PolyBolt authenticated, {len(subs)} subscriptions")
+        logger.info(f"PolyBolt authenticated, {len(subs)} subscriptions (Chainlink key supplied)")
         last = time.monotonic()
-        subscribed_at = time.monotonic()
         while True:
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
             except asyncio.TimeoutError:
-                now_mono = time.monotonic()
-                if now_mono - last > 45:
-                    raise RuntimeError("PolyBolt websocket silent for 45s")
-                # A socket may still send control frames while its price feed is dead.
-                # Give subscriptions 30s to produce the first usable spot price.
-                if now_mono - subscribed_at > 30:
-                    fresh_prices = [
-                        ts for sym, ts in live_chainlink_ts.items()
-                        if sym in SYMBOLS and now_mono - ts <= 30
-                    ]
-                    if not fresh_prices:
-                        raise RuntimeError("PolyBolt connected but no fresh Chainlink spot prices for 30s")
+                if time.monotonic() - last > 45:
+                    raise RuntimeError("PolyBolt silent for 45s")
                 continue
             last = time.monotonic()
             pb_diag["msgs"] += 1
@@ -2517,6 +2541,12 @@ async def polybolt_session():
                 if op == "error":
                     pb_diag["error"] = _pb_scrub(str(m_.get("code") or m_)[:120])
                     logger.warning(f"PolyBolt error: {pb_diag['error']}")
+                elif op == "subscribed":
+                    pb_diag["acks"][str(m_.get("channel"))] = str(m_.get("provider") or "")
+                    logger.info("PolyBolt subscription accepted: channel=%s provider=%s rid=%s",
+                                m_.get("channel"), m_.get("provider"), m_.get("rid"))
+                elif op == "authed":
+                    logger.info("PolyBolt authentication accepted")
                 continue
             ch = m_.get("channel")
             payload = m_.get("payload") or {}
@@ -2540,6 +2570,16 @@ async def polybolt_session():
                     if not m_.get("snapshot"):
                         live_chainlink[usdt_] = v
                         live_chainlink_ts[usdt_] = time.monotonic()
+                        pb_diag["spot_last"] = time.time()
+                # the snapshot holds the last ~2 minutes: use its newest point right away (otherwise a coin has no price
+                # after every (re)connect until the first live tick arrives), but only if that point is itself still fresh
+                if m_.get("snapshot") and h_:
+                    t_last, v_last = h_[-1]
+                    age = time.time() - t_last
+                    if 0 <= age <= CL_FRESH_SEC - 1.0 and time.monotonic() - live_chainlink_ts.get(usdt_, 0.0) > age:
+                        live_chainlink[usdt_] = v_last
+                        live_chainlink_ts[usdt_] = time.monotonic() - age
+                        pb_diag["spot_last"] = max(float(pb_diag.get("spot_last") or 0.0), t_last)
                 pb_diag["spot_msgs"] += 1
 
 
@@ -2627,6 +2667,7 @@ def twap_last(symbol: str, max_age: float = 6.0) -> Optional[float]:
 async def rtds_session():
     """One websocket session. Raises (-> reconnect) when the connection is dead OR silently stopped sending prices."""
     async with websockets.connect(RTDS_URL, ping_interval=None, close_timeout=5, open_timeout=10) as ws:
+        diag["fallback_connected"] = True
         # one subscription for ALL chainlink symbols (no filters) - most reliable
         subs = [{"topic": "crypto_prices_chainlink", "type": "*", "filters": ""}]
         await ws.send(json.dumps({"action": "subscribe", "subscriptions": subs}))
@@ -2647,6 +2688,8 @@ async def rtds_session():
         last_ping = t_conn
         last_data = t_conn          # last time a real Chainlink PRICE arrived (PONG does not count)
         while True:
+            if polybolt_healthy():
+                return          # PolyBolt works again: the legacy feed is not needed (and must not overwrite its prices)
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
             except asyncio.TimeoutError:
@@ -2713,17 +2756,28 @@ async def rtds_session():
 
 
 async def rtds_loop():
+    """Legacy public feed, used ONLY as a fallback while PolyBolt is down / not configured. Polymarket is retiring it,
+    so it may deliver nothing: then it just retries slowly and the dashboard shows the PolyBolt problem."""
+    delay = 2.0
     while True:
+        if polybolt_healthy():
+            diag["fallback_connected"] = False
+            delay = 2.0
+            await asyncio.sleep(3)
+            continue
         try:
             await rtds_session()
+            delay = 2.0
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.warning(f"RTDS reconnect in 2s: {e!r}")
+            diag["fallback_connected"] = False
             diag["rtds_reconnects"] += 1
             diag["last_reconnect"] = repr(e)[:150]
             diag["last_reconnect_at"] = datetime.now(timezone.utc).isoformat()
-        await asyncio.sleep(2)
+            delay = min(delay * 2, 30.0)
+            logger.debug(f"RTDS fallback reconnect in {delay:.0f}s: {e!r}")
+        await asyncio.sleep(delay)
 
 
 async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int, window_start: datetime,
@@ -3009,7 +3063,7 @@ async def price_loop(tf: Optional[TF] = None):
                         logger.error(f"process {s}: {r!r}")
                     elif r:
                         any_ok = True
-                tf.error = None if any_ok else "Chainlink: немає свіжих цін"
+                tf.error = None if any_ok else ("Chainlink: немає свіжих цін — " + feed_problem())
                 await asyncio.sleep(1.5)      # keep 1.5s: momentum thresholds are tuned for this tick spacing
             except asyncio.CancelledError:
                 raise
@@ -3165,9 +3219,13 @@ async def health(request):
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
                          "rtds": diag,
+                         "feed_ok": polybolt_healthy(), "feed_problem": (None if polybolt_healthy() else feed_problem()),
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
-                         "polybolt": {k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in pb_diag.items()},
+                         "polybolt": {**{k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in pb_diag.items()},
+                                      "credentials_present": {"api_key": bool(PB_KEY), "api_secret": bool(PB_SECRET),
+                                                              "api_passphrase": bool(PB_PASS), "chainlink_api_key": bool(CHAINLINK_API_KEY)},
+                                      "missing_env": PB_MISSING_ENV},
                          "quotes": {"on": QUOTES_ON, **{k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in quote_diag.items() if k != "batch_off_at"}},
                          "ref": {"on": REF_ON, **{k: (round(time.time() - v, 1) if k == "last_msg" and v else v) for k, v in ref_diag.items()}},
                          "tf15": {"on": ENABLE_15M, "confirm_at": CONFIRM_AT_15, "early_from": EARLY_FROM_15,
@@ -3854,21 +3912,14 @@ async def dashboard(request):
 
 
 async def on_startup():
-    # Prefer the authenticated PolyBolt feed when credentials are configured.
-    # Do not run the legacy public RTDS feed alongside it: the two feeds can
-    # overwrite the same live price state and RTDS topics may be unavailable.
-    if POLYBOLT_ON:
-        logger.info("Primary Chainlink feed: PolyBolt (authenticated)")
-        spawn(supervise("polybolt", polybolt_loop))
-    else:
-        logger.warning(
-            "PolyBolt credentials are not configured; falling back to legacy RTDS. "
-            "If Chainlink prices remain stale, configure POLYMARKET_API_KEY, "
-            "POLYMARKET_API_SECRET and POLYMARKET_API_PASSPHRASE in the host environment."
-        )
-        spawn(supervise("rtds", rtds_loop))
+    # PolyBolt is the main price feed; the legacy RTDS feed runs only as a fallback while PolyBolt is not delivering.
+    spawn(supervise("rtds_fallback", rtds_loop))
     if QUOTES_ON:
         spawn(supervise("quotes", quotes_loop))
+    if POLYBOLT_ON:
+        spawn(supervise("polybolt", polybolt_loop))
+    else:
+        logger.error("PolyBolt disabled; missing environment variables: " + ", ".join(PB_MISSING_ENV))
     if REF_ON:
         spawn(supervise("ref", ref_loop))
     if FC_ON:
@@ -3877,7 +3928,7 @@ async def on_startup():
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
     spawn(keepalive_loop())
-    logger.info("Price feed + price loops started")
+    logger.info("PolyBolt + price loops started")
 
 
 _cid_cache: Dict[str, tuple] = {}
